@@ -351,6 +351,13 @@ const muzzle = new THREE.Sprite(new THREE.SpriteMaterial({map:glowMap, color:0x9
   transparent:true, blending:THREE.AdditiveBlending, depthWrite:false}));
 muzzle.visible = false;
 scene.add(muzzle);
+// Raises the beam toward the fingers, in degrees. Lower it if shots go too high
+const BEAM_LIFT = 45;
+function lift(p) {
+  if (!p) return p;
+  const a = THREE.MathUtils.degToRad(BEAM_LIFT);
+  return {...p, dir:p.dir.clone().multiplyScalar(Math.cos(a)).addScaledVector(p.up, Math.sin(a)).normalize()};
+}
 // Where a hand's palm is and which way it faces
 function palm(hand) {
   const w = jointPos(hand,'wrist'), i = jointPos(hand,'index-finger-phalanx-proximal');
@@ -362,7 +369,10 @@ function palm(hand) {
     const tip = jointPos(hand, f+'-finger-tip'), base = jointPos(hand, f+'-finger-phalanx-proximal');
     return tip && base && tip.distanceTo(w) > base.distanceTo(w)*1.5;
   });
-  return {pos:w.lerp(m,0.6), dir:dir.normalize(), open};
+  dir.normalize();
+  const up = m.clone().sub(w);
+  up.addScaledVector(dir, -up.dot(dir)).normalize(); // toward the fingers, along the palm
+  return {pos:w.lerp(m,0.6), dir, up, open};
 }
 function updateBeam(dt) {
   const cam = renderer.xr.getCamera();
@@ -382,7 +392,7 @@ function updateBeam(dt) {
     muzzle.scale.setScalar(0.05 + c.t*0.4);
     if (c.t > 0.35) {
       c.ready = false;  // close or lower the hand to fire again
-      queue.push({left:10, wait:0, aim:() => hand.visible && palm(hand)});
+      queue.push({left:10, wait:0, aim:() => hand.visible && lift(palm(hand))});
     }
   }
   for (let i=queue.length-1;i>=0;i--) {
@@ -392,6 +402,7 @@ function updateBeam(dt) {
     const p = q.aim();
     if (!p) { queue.splice(i,1); continue; }
     spawn(p.pos.clone().addScaledVector(p.dir,0.1), p.dir.clone().multiplyScalar(1.4));
+    bubbles[bubbles.length-1].userData.beam = true;
     flashes.push({pos:p.pos.clone(), color:new THREE.Color(0x99eeff), life:0.4});
     q.wait = 0.09;
     if (--q.left === 0) queue.splice(i,1);
@@ -501,9 +512,11 @@ function loop(time, frame) {
         scene.remove(b); bubbles.splice(i,1); continue;
       }
       shimmer(b, time, dt);
-      v.x += (Math.random()-0.5)*0.1*dt;
-      v.z += (Math.random()-0.5)*0.1*dt;
-      v.y += (0.03-v.y)*0.5*dt;
+      if (!b.userData.beam) {
+        v.x += (Math.random()-0.5)*0.1*dt;
+        v.z += (Math.random()-0.5)*0.1*dt;
+      }
+      if (!b.userData.beam) v.y += (0.03-v.y)*0.5*dt;
       const speed = v.length();
       ray.set(b.position, v.clone().normalize());
       ray.far = r + speed*0.15; // look ahead, since checks are spaced out
