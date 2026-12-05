@@ -93,9 +93,11 @@ function shimmer(b, time, dt) {
   const t = time/1000, h = (u.hue + t*0.04) % 1;
   b.material.color.setHSL(h, 0.9, 0.65);
   b.material.emissive.copy(b.material.color);
-  b.material.emissiveIntensity = 0.6 + 0.25*Math.sin(t*2 + u.hue*20);
+  b.material.emissiveIntensity = (0.6 + 0.25*Math.sin(t*2 + u.hue*20)) * brightness;
+  b.material.opacity = THREE.MathUtils.clamp(0.7*brightness, 0.3, 0.85);
   const halo = b.children[0];
   halo.material.color.setHSL((h+0.12)%1, 0.9, 0.6);
+  halo.material.opacity = Math.min(brightness, 1);
   halo.scale.setScalar(4 + 0.6*Math.sin(t*1.5 + u.hue*20));
   b.scale.setScalar(u.r * Math.min(u.age*2, 1));
 }
@@ -122,7 +124,16 @@ function spawn(pos, vel) {
 for (let i=0;i<2;i++) {
   for (const obj of [renderer.xr.getController(i), renderer.xr.getHand(i)]) scene.add(obj);
   const c = renderer.xr.getController(i);
+  let usedForDial = false;
+  const hand = renderer.xr.getHand(i);
+  c.addEventListener('connected', e => { hand.userData.side = e.data.handedness; });
+  c.addEventListener('selectstart', e => {
+    const tip = e.data?.hand && hand.joints['index-finger-tip'];
+    usedForDial = !!tip && e.data.handedness === 'right' && dial.visible &&
+      new THREE.Vector3().setFromMatrixPosition(tip.matrixWorld).distanceTo(dial.position) < 0.1;
+  });
   c.addEventListener('select', e => {
+    if (usedForDial || (dialGrab && e.data?.handedness === 'right')) return;
     // With hands, start at the pinching fingers; with controllers, at the controller
     const tip = e.data?.hand && renderer.xr.getHand(i).joints['index-finger-tip'];
     const p = new THREE.Vector3().setFromMatrixPosition((tip || c).matrixWorld);
@@ -199,6 +210,93 @@ function updateRoomLight(dt) {
   // Use the detailed room mesh if there is one, otherwise the flat planes
   const hasMesh = [...surfaces.values()].some(s => s.isMesh);
   for (const s of surfaces.values()) s.mesh.children[0].visible = s.isMesh || !hasMesh;
+}
+
+// Palm dial: look at your left palm, pinch the dial with your right hand and turn
+let brightness = 1;               // 0.1 (dim) to 2 (bright)
+let dialGrab = false, dialAngle = null, pinching = false;
+const dialCanvas = document.createElement('canvas');
+dialCanvas.width = dialCanvas.height = 256;
+const dialMap = new THREE.CanvasTexture(dialCanvas);
+dialMap.colorSpace = THREE.SRGBColorSpace;
+const dial = new THREE.Mesh(new THREE.CircleGeometry(0.045, 48),
+  new THREE.MeshBasicMaterial({map:dialMap, transparent:true, side:THREE.DoubleSide}));
+dial.visible = false;
+scene.add(dial);
+function drawDial() {
+  const g = dialCanvas.getContext('2d');
+  const start = Math.PI*0.75, sweep = Math.PI*1.5, end = start + sweep*(brightness-0.1)/1.9;
+  g.clearRect(0,0,256,256);
+  g.fillStyle = 'rgba(10,15,30,0.8)';
+  g.beginPath(); g.arc(128,128,126,0,Math.PI*2); g.fill();
+  g.lineWidth = 18; g.lineCap = 'round';
+  g.strokeStyle = '#334';
+  g.beginPath(); g.arc(128,128,100,start,start+sweep); g.stroke();
+  g.strokeStyle = '#6ff';
+  g.beginPath(); g.arc(128,128,100,start,end); g.stroke();
+  g.fillStyle = '#fff';
+  g.beginPath(); g.arc(128+100*Math.cos(end), 128+100*Math.sin(end), 15, 0, Math.PI*2); g.fill();
+  g.textAlign = 'center';
+  g.font = 'bold 52px sans-serif'; g.fillText(Math.round(brightness*100)+'%', 128, 142);
+  g.font = '24px sans-serif'; g.fillText('GLOW', 128, 180);
+  dialMap.needsUpdate = true;
+}
+drawDial();
+
+const handBySide = side => [0,1].map(i => renderer.xr.getHand(i))
+  .find(h => h.userData.side === side && h.visible);
+const jointPos = (hand, name) => {
+  const j = hand?.joints[name];
+  return j?.visible ? new THREE.Vector3().setFromMatrixPosition(j.matrixWorld) : null;
+};
+
+function updateDial() {
+  const left = handBySide('left');
+  const wrist = jointPos(left, 'wrist');
+  const index = jointPos(left, 'index-finger-phalanx-proximal');
+  const pinky = jointPos(left, 'pinky-finger-phalanx-proximal');
+  const middle = jointPos(left, 'middle-finger-phalanx-proximal');
+  if (!wrist || !index || !pinky || !middle) {
+    dial.visible = dialGrab = pinching = false;
+    return;
+  }
+  const normal = pinky.clone().sub(wrist).cross(index.clone().sub(wrist)).normalize();
+  const center = wrist.clone().lerp(middle, 0.6).addScaledVector(normal, 0.035);
+  const head = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
+  const facing = normal.dot(head.sub(center).normalize());
+  // show when the palm faces you; stays while being turned
+  dial.visible = dialGrab || facing > (dial.visible ? 0.35 : 0.6);
+
+  // keep the dial flat on the palm, top toward the fingers
+  const up = middle.clone().sub(wrist).addScaledVector(normal, -middle.clone().sub(wrist).dot(normal)).normalize();
+  const side = up.clone().cross(normal);
+  dial.position.copy(center);
+  dial.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(side, up, normal));
+  dial.updateMatrixWorld();
+
+  const right = handBySide('right');
+  const thumbTip = jointPos(right, 'thumb-tip'), indexTip = jointPos(right, 'index-finger-tip');
+  if (!thumbTip || !indexTip) { dialGrab = pinching = false; return; }
+  const gap = thumbTip.distanceTo(indexTip);
+  const point = thumbTip.add(indexTip).multiplyScalar(0.5);
+  const wasPinching = pinching;
+  pinching = gap < (pinching ? 0.04 : 0.025);
+  if (!pinching) dialGrab = false;
+  else if (!wasPinching && dial.visible && point.distanceTo(center) < 0.08) {
+    dialGrab = true;
+    dialAngle = null;
+  }
+  if (!dialGrab) return;
+  const local = dial.worldToLocal(point);
+  if (Math.hypot(local.x, local.y) < 0.008) { dialAngle = null; return; }
+  const angle = Math.atan2(local.y, local.x);
+  if (dialAngle !== null) {
+    const delta = Math.atan2(Math.sin(angle-dialAngle), Math.cos(angle-dialAngle));
+    // clockwise = brighter
+    brightness = THREE.MathUtils.clamp(brightness - delta*1.9/(Math.PI*1.5), 0.1, 2);
+    drawDial();
+  }
+  dialAngle = angle;
 }
 
 // Smooth invisible hand shape: small spheres along each finger bone
@@ -282,6 +380,7 @@ function loop(time, frame) {
   if (frame) {
     updateSurfaces(frame);
     updateHands();
+    updateDial();
     tick++;
     started ||= time;
     // No room data after 4 seconds: ask the headset to scan the room
