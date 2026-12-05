@@ -33,7 +33,7 @@ function spawn(pos, vel) {
   if (bubbles.length >= 30) scene.remove(bubbles.shift());
   const b = new THREE.Mesh(geo, new THREE.MeshPhongMaterial({
     color:new THREE.Color().setHSL(Math.random(),0.8,0.7),
-    transparent:true, opacity:0.45, shininess:200, depthWrite:false}));
+    transparent:true, opacity:0.20, shininess:200, depthWrite:false}));
   b.userData = {r:0.04+Math.random()*0.05, v:vel};
   b.scale.setScalar(b.userData.r);
   b.position.copy(pos);
