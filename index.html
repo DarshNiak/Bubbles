@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Room Bubbles</title>
+<style>body{font-family:sans-serif;text-align:center;padding:40px 16px}button{font-size:24px;padding:16px 32px}</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"}}</script>
+</head>
+<body>
+<h1>Room Bubbles</h1>
+<p>Pull the trigger or pinch to blow a bubble. Touch bubbles to pop them.</p>
+<button id="start">Start mixed reality</button>
+<p id="msg"></p>
+<script type="module">
+import * as THREE from 'three';
+
+const renderer = new THREE.WebGLRenderer({antialias:true, alpha:true});
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(70, innerWidth/innerHeight, 0.05, 30);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 3));
+
+const msg = document.getElementById('msg');
+const geo = new THREE.SphereGeometry(1, 32, 16);
+const bubbles = [], surfaces = new Map(), inputs = [];
+const ray = new THREE.Raycaster();
+const hidden = new THREE.MeshBasicMaterial({side:THREE.DoubleSide});
+
+function spawn(pos, vel) {
+  if (bubbles.length >= 30) scene.remove(bubbles.shift());
+  const b = new THREE.Mesh(geo, new THREE.MeshPhongMaterial({
+    color:new THREE.Color().setHSL(Math.random(),0.8,0.7),
+    transparent:true, opacity:0.45, shininess:200, depthWrite:false}));
+  b.userData = {r:0.04+Math.random()*0.05, v:vel};
+  b.scale.setScalar(b.userData.r);
+  b.position.copy(pos);
+  scene.add(b);
+  bubbles.push(b);
+}
+
+for (let i=0;i<2;i++) {
+  for (const obj of [renderer.xr.getController(i), renderer.xr.getHand(i)]) scene.add(obj);
+  const c = renderer.xr.getController(i);
+  c.addEventListener('select', () => {
+    const p = new THREE.Vector3().setFromMatrixPosition(c.matrixWorld);
+    const d = new THREE.Vector3(0,0,-1).transformDirection(c.matrixWorld);
+    spawn(p.addScaledVector(d,0.15), d.multiplyScalar(0.35));
+  });
+  inputs.push(c, renderer.xr.getHand(i));
+}
+
+// Real room geometry (invisible, used only for collisions)
+function updateSurfaces(frame) {
+  const space = renderer.xr.getReferenceSpace();
+  const found = new Set();
+  const sync = (item, poseSpace, build) => {
+    found.add(item);
+    let s = surfaces.get(item);
+    if (!s || s.time !== item.lastChangedTime) {
+      s = {mesh:new THREE.Mesh(build(), hidden), time:item.lastChangedTime};
+      s.mesh.matrixAutoUpdate = false;
+      surfaces.set(item, s);
+    }
+    const pose = frame.getPose(poseSpace, space);
+    if (pose) { s.mesh.matrix.fromArray(pose.transform.matrix); s.mesh.matrixWorld.copy(s.mesh.matrix); }
+  };
+  frame.detectedMeshes?.forEach(m => sync(m, m.meshSpace, () => {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(m.vertices.slice(),3));
+    g.setIndex(new THREE.BufferAttribute(m.indices.slice(),1));
+    g.computeBoundingSphere();
+    return g;
+  }));
+  frame.detectedPlanes?.forEach(p => sync(p, p.planeSpace, () => {
+    const pts = p.polygon.map(v => new THREE.Vector3(v.x,v.y,v.z));
+    const idx = [];
+    for (let i=1;i<pts.length-1;i++) idx.push(0,i,i+1);
+    const g = new THREE.BufferGeometry().setFromPoints(pts);
+    g.setIndex(idx);
+    return g;
+  }));
+  for (const k of surfaces.keys()) if (!found.has(k)) surfaces.delete(k);
+}
+
+let last = 0, timer = 0, started = 0, asked = false;
+function loop(time, frame) {
+  const dt = Math.min((time-last)/1000, 0.05); last = time;
+  if (frame) {
+    updateSurfaces(frame);
+    started ||= time;
+    // No room data after 4 seconds: ask the headset to scan the room
+    if (!asked && !surfaces.size && time-started > 4000) {
+      asked = true;
+      frame.session.initiateRoomCapture?.().catch(()=>{});
+    }
+    const head = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
+    timer += dt;
+    if (timer > 1.2) {
+      timer = 0;
+      const p = new THREE.Vector3((Math.random()-0.5)*1.5, -0.3, (Math.random()-0.5)*1.5).add(head);
+      spawn(p, new THREE.Vector3((Math.random()-0.5)*0.2, 0.08, (Math.random()-0.5)*0.2));
+    }
+    const tips = inputs.map(o => o.joints ? o.joints['index-finger-tip'] : o)
+      .filter(o => o && o.visible)
+      .map(o => new THREE.Vector3().setFromMatrixPosition(o.matrixWorld));
+    const walls = [...surfaces.values()].map(s => s.mesh);
+    for (let i=bubbles.length-1;i>=0;i--) {
+      const b = bubbles[i], {r,v} = b.userData;
+      if (tips.some(t => t.distanceTo(b.position) < r+0.02)) {
+        scene.remove(b); bubbles.splice(i,1); continue;
+      }
+      v.x += (Math.random()-0.5)*0.1*dt;
+      v.z += (Math.random()-0.5)*0.1*dt;
+      v.y += (0.03-v.y)*0.5*dt;
+      const speed = v.length();
+      ray.set(b.position, v.clone().normalize());
+      ray.far = r + speed*dt;
+      const hit = ray.intersectObjects(walls, false)[0];
+      if (hit) {
+        const n = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);
+        if (n.dot(v) > 0) n.negate();
+        v.reflect(n).multiplyScalar(0.85);
+      } else b.position.addScaledVector(v, dt);
+    }
+  }
+  renderer.render(scene, camera);
+}
+renderer.setAnimationLoop(loop);
+
+document.getElementById('start').onclick = async () => {
+  if (renderer.xr.isPresenting) return;
+  try {
+    const session = await navigator.xr.requestSession('immersive-ar', {
+      requiredFeatures:['local-floor'],
+      optionalFeatures:['plane-detection','mesh-detection','hand-tracking','depth-sensing'],
+      depthSensing:{usagePreference:['gpu-optimized'], dataFormatPreference:['luminance-alpha','float32']}
+    });
+    renderer.xr.setReferenceSpaceType('local-floor');
+    session.addEventListener('end', () => { surfaces.clear(); started = 0; asked = false; });
+    await renderer.xr.setSession(session);
+  } catch (e) {
+    msg.textContent = 'Could not start. Open this over https in the Quest Browser. ' + e.message;
+  }
+};
+</script>
+</body>
+</html>
