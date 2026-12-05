@@ -24,19 +24,70 @@ const camera = new THREE.PerspectiveCamera(70, innerWidth/innerHeight, 0.05, 30)
 scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 3));
 
 const msg = document.getElementById('msg');
-const geo = new THREE.SphereGeometry(1, 32, 16);
+const geo = new THREE.SphereGeometry(1, 20, 12);
 const bubbles = [], surfaces = new Map(), inputs = [];
 const ray = new THREE.Raycaster();
 const hidden = new THREE.MeshBasicMaterial({side:THREE.DoubleSide});
+
+// Soft round gradient, shared by every bubble's halo
+const glowCanvas = document.createElement('canvas');
+glowCanvas.width = glowCanvas.height = 128;
+const g2d = glowCanvas.getContext('2d');
+const grad = g2d.createRadialGradient(64,64,0,64,64,64);
+grad.addColorStop(0, 'rgba(255,255,255,0.6)');
+grad.addColorStop(0.4, 'rgba(255,255,255,0.35)');
+grad.addColorStop(1, 'rgba(255,255,255,0)');
+g2d.fillStyle = grad;
+g2d.fillRect(0,0,128,128);
+const glowMap = new THREE.CanvasTexture(glowCanvas);
+
+const sparks = [];
+// Burst of glowing dust when a bubble pops
+function burst(pos, color) {
+  const pts = [], vel = [];
+  for (let i=0;i<24;i++) {
+    pts.push(pos.clone());
+    vel.push(new THREE.Vector3().randomDirection().multiplyScalar(0.1+Math.random()*0.3));
+  }
+  const m = new THREE.Points(new THREE.BufferGeometry().setFromPoints(pts),
+    new THREE.PointsMaterial({map:glowMap, color, size:0.03, transparent:true,
+      blending:THREE.AdditiveBlending, depthWrite:false}));
+  m.frustumCulled = false;
+  m.userData = {vel, life:1};
+  scene.add(m);
+  sparks.push(m);
+}
+
+// Slow colour shifting, breathing halo, gentle grow-in
+function shimmer(b, time, dt) {
+  const u = b.userData;
+  u.age = (u.age || 0) + dt;
+  u.hue ??= Math.random();
+  const t = time/1000, h = (u.hue + t*0.04) % 1;
+  b.material.color.setHSL(h, 0.9, 0.65);
+  b.material.emissive.copy(b.material.color);
+  b.material.emissiveIntensity = 0.6 + 0.25*Math.sin(t*2 + u.hue*20);
+  const halo = b.children[0];
+  halo.material.color.setHSL((h+0.12)%1, 0.9, 0.6);
+  halo.scale.setScalar(4 + 0.6*Math.sin(t*1.5 + u.hue*20));
+  b.scale.setScalar(u.r * Math.min(u.age*2, 1));
+}
 
 function spawn(pos, vel) {
   if (bubbles.length >= 30) scene.remove(bubbles.shift());
   const b = new THREE.Mesh(geo, new THREE.MeshPhongMaterial({
     color:new THREE.Color().setHSL(Math.random(),0.8,0.7),
-    transparent:true, opacity:0.90, shininess:200, depthWrite:false}));
+    transparent:true, opacity:0.7, shininess:200, depthWrite:false}));
+  b.material.emissive.copy(b.material.color);
+  b.material.emissiveIntensity = 0.6; // self-glow strength
   b.userData = {r:0.04+Math.random()*0.05, v:vel};
   b.scale.setScalar(b.userData.r);
   b.position.copy(pos);
+  const halo = new THREE.Sprite(new THREE.SpriteMaterial({
+    map:glowMap, color:b.material.color, transparent:true,
+    blending:THREE.AdditiveBlending, depthWrite:false}));
+  halo.scale.setScalar(4); // halo size compared with the bubble radius
+  b.add(halo);
   scene.add(b);
   bubbles.push(b);
 }
@@ -85,11 +136,12 @@ function updateSurfaces(frame) {
   for (const k of surfaces.keys()) if (!found.has(k)) surfaces.delete(k);
 }
 
-let last = 0, timer = 0, started = 0, asked = false;
+let tick = 0, last = 0, timer = 0, started = 0, asked = false;
 function loop(time, frame) {
   const dt = Math.min((time-last)/1000, 0.05); last = time;
   if (frame) {
     updateSurfaces(frame);
+    tick++;
     started ||= time;
     // No room data after 4 seconds: ask the headset to scan the room
     if (!asked && !surfaces.size && time-started > 4000) {
@@ -110,21 +162,33 @@ function loop(time, frame) {
     for (let i=bubbles.length-1;i>=0;i--) {
       const b = bubbles[i], {r,v} = b.userData;
       if (tips.some(t => t.distanceTo(b.position) < r+0.02)) {
+        burst(b.position, b.material.color);
         scene.remove(b); bubbles.splice(i,1); continue;
       }
+      shimmer(b, time, dt);
       v.x += (Math.random()-0.5)*0.1*dt;
       v.z += (Math.random()-0.5)*0.1*dt;
       v.y += (0.03-v.y)*0.5*dt;
       const speed = v.length();
       ray.set(b.position, v.clone().normalize());
-      ray.far = r + speed*dt;
-      const hit = ray.intersectObjects(walls, false)[0];
+      ray.far = r + speed*0.15; // look ahead, since checks are spaced out
+      // Wall checks are costly, so each bubble is checked every 6th frame
+      const hit = (tick+i)%6 === 0 && ray.intersectObjects(walls, false)[0];
       if (hit) {
         const n = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);
         if (n.dot(v) > 0) n.negate();
         v.reflect(n).multiplyScalar(0.85);
-      } else b.position.addScaledVector(v, dt);
+      }
+      b.position.addScaledVector(v, dt);
     }
+  }
+  for (let i=sparks.length-1;i>=0;i--) {
+    const m = sparks[i], u = m.userData, a = m.geometry.attributes.position;
+    u.life -= dt;
+    u.vel.forEach((v,j) => a.setXYZ(j, a.getX(j)+v.x*dt, a.getY(j)+v.y*dt, a.getZ(j)+v.z*dt));
+    a.needsUpdate = true;
+    m.material.opacity = Math.max(u.life, 0);
+    if (u.life <= 0) { scene.remove(m); m.geometry.dispose(); m.material.dispose(); sparks.splice(i,1); }
   }
   renderer.render(scene, camera);
 }
