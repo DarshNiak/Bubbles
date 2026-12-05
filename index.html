@@ -62,6 +62,7 @@ function burst(pos, color) {
 // Big wall explosion: bright core, wide coloured shell and a glitter ring
 function firework(pos, normal) {
   const hue = Math.random();
+  flashes.push({pos:pos.clone().addScaledVector(normal,0.2), color:new THREE.Color().setHSL(hue,1,0.6), life:1.5});
   const layer = (count, speed, size, life, h) => {
     const pts = [], vel = [];
     for (let i=0;i<count;i++) {
@@ -131,6 +132,75 @@ for (let i=0;i<2;i++) {
   inputs.push(c, renderer.xr.getHand(i));
 }
 
+// Coloured light cast by bubbles and explosions onto the scanned room
+const ROOM_GLOW = 0.35;  // brightness of the light on real surfaces
+const MAX_LIGHTS = 20;
+const flashes = [];
+const lightPos = Array.from({length:MAX_LIGHTS}, () => new THREE.Vector3());
+const lightCol = Array.from({length:MAX_LIGHTS}, () => new THREE.Color(0,0,0));
+const lightCount = {value:0};
+const roomLight = new THREE.ShaderMaterial({
+  uniforms:{lightPos:{value:lightPos}, lightCol:{value:lightCol}, lightCount},
+  vertexShader:`
+    varying vec3 vWorld;
+    void main() {
+      vec4 w = modelMatrix * vec4(position,1.0);
+      vWorld = w.xyz;
+      gl_Position = projectionMatrix * viewMatrix * w;
+    }`,
+  fragmentShader:`
+    uniform vec3 lightPos[${MAX_LIGHTS}];
+    uniform vec3 lightCol[${MAX_LIGHTS}];
+    uniform int lightCount;
+    varying vec3 vWorld;
+    void main() {
+      vec3 n = normalize(cross(dFdx(vWorld), dFdy(vWorld)));
+      if (dot(n, cameraPosition - vWorld) < 0.0) n = -n;
+      vec3 sum = vec3(0.0);
+      for (int i=0;i<${MAX_LIGHTS};i++) {
+        if (i >= lightCount) break;
+        vec3 L = lightPos[i] - vWorld;
+        float d2 = dot(L,L);
+        float facing = max(dot(n, L*inversesqrt(d2+0.0001)), 0.0);
+        float fade = max(1.0 - d2/4.0, 0.0);   // reaches about 2 metres
+        sum += lightCol[i] * (0.25 + 0.75*facing) * fade*fade / (1.0 + d2*8.0);
+      }
+      // tiny noise prevents visible bands in a dark room
+      float noise = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898,78.233)))*43758.5453);
+      gl_FragColor = vec4(max(sum + (noise-0.5)/255.0, 0.0), 0.0);
+    }`,
+  transparent:true, depthWrite:false, side:THREE.DoubleSide,
+  // add light on top of passthrough
+  blending:THREE.CustomBlending, blendSrc:THREE.OneFactor, blendDst:THREE.OneFactor,
+  blendSrcAlpha:THREE.ZeroFactor, blendDstAlpha:THREE.OneFactor,
+  polygonOffset:true, polygonOffsetFactor:-1, polygonOffsetUnits:-1
+});
+
+function updateRoomLight(dt) {
+  let n = 0;
+  const add = (pos, color, power) => {
+    if (n >= MAX_LIGHTS) return;
+    lightPos[n].copy(pos);
+    lightCol[n].copy(color).multiplyScalar(power);
+    n++;
+  };
+  for (let i=flashes.length-1;i>=0;i--) {
+    const f = flashes[i];
+    f.life -= dt;
+    if (f.life <= 0) flashes.splice(i,1);
+    else add(f.pos, f.color, ROOM_GLOW*6*(f.life/1.5)**2);
+  }
+  // newest bubbles first; bigger and brighter bubbles cast more light
+  for (let i=bubbles.length-1;i>=0;i--) {
+    const b = bubbles[i];
+    add(b.position, b.material.color, ROOM_GLOW*b.material.emissiveIntensity*(b.scale.x/0.07));
+  }
+  lightCount.value = n;
+  // Use the detailed room mesh if there is one, otherwise the flat planes
+  const hasMesh = [...surfaces.values()].some(s => s.isMesh);
+  for (const s of surfaces.values()) s.mesh.children[0].visible = s.isMesh || !hasMesh;
+}
+
 // Smooth invisible hand shape: small spheres along each finger bone
 const handShape = new THREE.InstancedMesh(new THREE.SphereGeometry(1,10,8), hidden, 600);
 handShape.frustumCulled = false;
@@ -174,6 +244,11 @@ function updateSurfaces(frame) {
       s = {mesh:new THREE.Mesh(build(), hidden), time:item.lastChangedTime};
       s.mesh.matrixAutoUpdate = false;
       s.mesh.renderOrder = -1;
+      s.isMesh = !!item.vertices;
+      const lit = new THREE.Mesh(s.mesh.geometry, roomLight);
+      lit.renderOrder = -0.5;
+      lit.frustumCulled = false;
+      s.mesh.add(lit);
       scene.add(s.mesh);
       s.isWall = item.semanticLabel === 'wall';
       surfaces.set(item, s);
@@ -260,6 +335,7 @@ function loop(time, frame) {
     m.material.opacity = THREE.MathUtils.clamp(u.life, 0, 1);
     if (u.life <= 0) { scene.remove(m); m.geometry.dispose(); m.material.dispose(); sparks.splice(i,1); }
   }
+  updateRoomLight(dt);
   renderer.render(scene, camera);
 }
 renderer.setAnimationLoop(loop);
