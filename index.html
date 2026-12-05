@@ -238,6 +238,12 @@ function updateRoomLight(dt) {
     if (f.life <= 0) flashes.splice(i,1);
     else add(f.pos, f.color, ROOM_GLOW*6*(f.life/1.5)**2);
   }
+  // a few falling stars light up the room around them
+  let rainLights = 0;
+  for (const d of drops) {
+    if (rainLights >= 10) break;
+    if (d.live) { add(d.pos, d.color, ROOM_GLOW*0.8); rainLights++; }
+  }
   // newest bubbles first; bigger and brighter bubbles cast more light
   for (let i=bubbles.length-1;i>=0;i--) {
     const b = bubbles[i];
@@ -552,6 +558,7 @@ function buildStars(corners) {
   g.setAttribute('color', new THREE.Float32BufferAttribute(col,3));
   g.setAttribute('size', new THREE.Float32BufferAttribute(size,1));
   g.setAttribute('phase', new THREE.Float32BufferAttribute(phase,1));
+  starArea = {x0, x1, z0, z1, y};
   const points = new THREE.Points(g, starMaterial);
   points.frustumCulled = false;
   return points;
@@ -579,6 +586,80 @@ function updateStars(frame, time, dt) {
   if (stars) { scene.remove(stars); stars.geometry.dispose(); }
   stars = buildStars(corners);
   scene.add(stars);
+}
+
+// Star rain: clap while stars are on to start it, clap again to stop
+const DROPS = 350, TAIL = 8;
+let raining = false, apartTime = -1e9, clapTime = -1e9, starArea = null;
+function updateClap(time) {
+  if (!starsOn) { raining = false; return; }
+  const l = handBySide('left'), r = handBySide('right');
+  const a = l && palm(l), b = r && palm(r);
+  if (!a || !b) return;
+  const d = a.pos.distanceTo(b.pos);
+  if (d > 0.22) apartTime = time;
+  // hands must come together quickly after being apart
+  else if (d < 0.11 && time - apartTime < 600 && time - clapTime > 1000) {
+    raining = !raining;
+    clapTime = time;
+    apartTime = -1e9;
+  }
+}
+const dropColors = [0x9fc4ff, 0xffffff, 0xc9b0ff, 0xffe2b0].map(c => new THREE.Color(c));
+const drops = Array.from({length:DROPS}, (_,i) => ({pos:new THREE.Vector3(), color:dropColors[i%4],
+  speed:0, len:0, wait:0, live:false}));
+const headGeo = new THREE.BufferGeometry(), tailGeo = new THREE.BufferGeometry();
+const attr = (g, name, n, itemSize) => g.setAttribute(name, new THREE.BufferAttribute(new Float32Array(n*itemSize), itemSize));
+attr(headGeo,'position',DROPS,3); attr(headGeo,'color',DROPS,3); attr(headGeo,'size',DROPS,1); attr(headGeo,'phase',DROPS,1);
+attr(tailGeo,'position',DROPS*TAIL*2,3); attr(tailGeo,'color',DROPS*TAIL*2,3);
+const rainMaterial = () => starMaterial.clone();
+let rainHeads = null;
+const rainTails = new THREE.LineSegments(tailGeo, new THREE.LineBasicMaterial({vertexColors:true,
+  transparent:true, depthWrite:false, blending:THREE.CustomBlending,
+  blendSrc:THREE.OneFactor, blendDst:THREE.OneFactor,
+  blendSrcAlpha:THREE.ZeroFactor, blendDstAlpha:THREE.OneFactor}));
+rainTails.frustumCulled = false;
+scene.add(rainTails);
+function updateRain(time, dt) {
+  if (!rainHeads) {
+    const m = rainMaterial();
+    m.uniforms.fade.value = 1;
+    rainHeads = new THREE.Points(headGeo, m);
+    rainHeads.frustumCulled = false;
+    scene.add(rainHeads);
+  }
+  rainHeads.material.uniforms.time.value = time/1000;
+  const hp = headGeo.attributes.position, hc = headGeo.attributes.color, hs = headGeo.attributes.size;
+  const tp = tailGeo.attributes.position, tc = tailGeo.attributes.color;
+  drops.forEach((d,i) => {
+    if (d.live) {
+      d.pos.y -= d.speed*dt;
+      if (d.pos.y < 0.03) d.live = false;
+    }
+    if (!d.live) {
+      d.wait -= dt;
+      if (raining && starArea && d.wait <= 0) {
+        const {x0,x1,z0,z1,y} = starArea;
+        d.pos.set(x0+Math.random()*(x1-x0), y, z0+Math.random()*(z1-z0));
+        d.speed = 0.35+Math.random()*0.6;
+        d.len = 0.12+d.speed*0.3;
+        d.wait = Math.random()*1.5;
+        d.top = y;
+        d.live = true;
+      } else if (!raining) d.wait = Math.random()*2; // so the next rain starts gently
+    }
+    const k = d.live ? 1 : 0, c = d.color;
+    hp.setXYZ(i, d.pos.x, d.pos.y, d.pos.z);
+    hc.setXYZ(i, c.r*k, c.g*k, c.b*k);
+    hs.setX(i, 7);
+    // tail fades smoothly from the star upward, never above the ceiling
+    for (let j=0;j<TAIL;j++) for (let e=0;e<2;e++) {
+      const f = (j+e)/TAIL, n = (i*TAIL+j)*2+e, glow = k*(1-f)**2*0.8;
+      tp.setXYZ(n, d.pos.x, Math.min(d.pos.y + d.len*f, d.top || d.pos.y), d.pos.z);
+      tc.setXYZ(n, c.r*glow, c.g*glow, c.b*glow);
+    }
+  });
+  for (const a of [hp,hc,hs,tp,tc]) a.needsUpdate = true;
 }
 
 // Smooth invisible hand shape: small spheres along each finger bone
@@ -666,6 +747,8 @@ function loop(time, frame) {
     updateSwitch(time);
     updateStarSwitch(time);
     updateStars(frame, time, dt);
+    updateClap(time);
+    updateRain(time, dt);
     updateBeam(dt);
     tick++;
     started ||= time;
@@ -747,7 +830,7 @@ document.getElementById('start').onclick = async () => {
       optionalFeatures:['plane-detection','mesh-detection','hand-tracking']
     });
     renderer.xr.setReferenceSpaceType('local-floor');
-    session.addEventListener('end', () => { surfaces.forEach(s => scene.remove(s.mesh)); surfaces.clear(); queue.length = 0; if (stars) { scene.remove(stars); stars = starKey = null; } started = 0; asked = false; });
+    session.addEventListener('end', () => { surfaces.forEach(s => scene.remove(s.mesh)); surfaces.clear(); queue.length = 0; raining = false; drops.forEach(d => d.live = false); if (stars) { scene.remove(stars); stars = starKey = null; } started = 0; asked = false; });
     await renderer.xr.setSession(session);
   } catch (e) {
     msg.textContent = 'Could not start. Open this over https in the Quest Browser. ' + e.message;
