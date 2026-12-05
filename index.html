@@ -18,6 +18,8 @@ import * as THREE from 'three';
 const renderer = new THREE.WebGLRenderer({antialias:true, alpha:true});
 renderer.setSize(innerWidth, innerHeight);
 renderer.xr.enabled = true;
+renderer.xr.setFramebufferScaleFactor(1.2); // sharper picture
+renderer.xr.setFoveation(0.3);             // less blur at the edges of view
 document.body.appendChild(renderer.domElement);
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(70, innerWidth/innerHeight, 0.05, 30);
@@ -59,6 +61,19 @@ function burst(pos, color) {
   sparks.push(m);
 }
 
+// Sharp spark: solid white-hot centre with only a thin soft edge
+const sparkCanvas = document.createElement('canvas');
+sparkCanvas.width = sparkCanvas.height = 64;
+const sg = sparkCanvas.getContext('2d');
+const sgrad = sg.createRadialGradient(32,32,0,32,32,32);
+sgrad.addColorStop(0, 'rgba(255,255,255,1)');
+sgrad.addColorStop(0.35, 'rgba(255,255,255,1)');
+sgrad.addColorStop(0.5, 'rgba(255,255,255,0.35)');
+sgrad.addColorStop(1, 'rgba(255,255,255,0)');
+sg.fillStyle = sgrad;
+sg.fillRect(0,0,64,64);
+const sparkMap = new THREE.CanvasTexture(sparkCanvas);
+
 // Big wall explosion: bright core, wide coloured shell and a glitter ring
 function firework(pos, normal) {
   const hue = Math.random();
@@ -72,17 +87,30 @@ function firework(pos, normal) {
       pts.push(pos.clone());
     }
     const m = new THREE.Points(new THREE.BufferGeometry().setFromPoints(pts),
-      new THREE.PointsMaterial({map:glowMap, color:new THREE.Color().setHSL(h%1,1,0.65), size,
+      new THREE.PointsMaterial({map:count > 1 ? sparkMap : glowMap, color:new THREE.Color().setHSL(h%1,1,0.65), size,
         transparent:true, blending:THREE.AdditiveBlending, depthWrite:false}));
     m.frustumCulled = false;
     m.userData = {vel, life, gravity:0.5, drag:1.5};
+    if (count > 1) {
+      // thin streak behind every spark: bright at the head, fading at the tail
+      const c = m.material.color, colors = [];
+      for (let i=0;i<count;i++) colors.push(c.r,c.g,c.b, 0,0,0);
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(pts.flatMap(q => [q.x,q.y,q.z,q.x,q.y,q.z]), 3));
+      g.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+      const trail = new THREE.LineSegments(g, new THREE.LineBasicMaterial({vertexColors:true,
+        transparent:true, blending:THREE.AdditiveBlending, depthWrite:false}));
+      trail.frustumCulled = false;
+      m.add(trail);
+      m.userData.trail = trail;
+    }
     scene.add(m);
     sparks.push(m);
   };
-  layer(1, 0, 0.7, 0.35, hue);          // flash
-  layer(160, 1.8, 0.06, 1.8, hue);      // outer shell
-  layer(90, 1.0, 0.05, 1.5, hue+0.33);  // inner shell
-  layer(60, 2.3, 0.025, 2.2, hue+0.66); // glitter
+  layer(1, 0, 0.45, 0.2, hue);          // short soft flash
+  layer(160, 1.8, 0.028, 1.8, hue);      // outer shell
+  layer(90, 1.0, 0.022, 1.5, hue+0.33);  // inner shell
+  layer(60, 2.3, 0.012, 2.2, hue+0.66); // glitter
 }
 
 // Slow colour shifting, breathing halo, gentle grow-in
@@ -546,7 +574,19 @@ function loop(time, frame) {
     u.vel.forEach((v,j) => a.setXYZ(j, a.getX(j)+v.x*dt, a.getY(j)+v.y*dt, a.getZ(j)+v.z*dt));
     a.needsUpdate = true;
     m.material.opacity = THREE.MathUtils.clamp(u.life, 0, 1);
-    if (u.life <= 0) { scene.remove(m); m.geometry.dispose(); m.material.dispose(); sparks.splice(i,1); }
+    if (u.trail) {
+      const t = u.trail.geometry.attributes.position;
+      u.vel.forEach((v,j) => {
+        const x = a.getX(j), y = a.getY(j), z = a.getZ(j);
+        t.setXYZ(j*2, x, y, z);
+        t.setXYZ(j*2+1, x-v.x*0.09, y-v.y*0.09, z-v.z*0.09);
+      });
+      t.needsUpdate = true;
+      u.trail.material.opacity = m.material.opacity;
+      // sparks crackle and twinkle as they die out
+      if (u.life < 0.8) m.material.opacity *= Math.random() < 0.5 ? 0.2 : 1.2;
+    }
+    if (u.life <= 0) { scene.remove(m); u.trail?.geometry.dispose(); u.trail?.material.dispose(); m.geometry.dispose(); m.material.dispose(); sparks.splice(i,1); }
   }
   updateRoomLight(dt);
   renderer.render(scene, camera);
