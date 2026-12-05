@@ -130,12 +130,19 @@ for (let i=0;i<2;i++) {
   c.addEventListener('selectstart', e => {
     const tip = e.data?.hand && hand.joints['index-finger-tip'];
     usedForDial = !!tip && e.data.handedness === 'right' && dial.visible &&
-      new THREE.Vector3().setFromMatrixPosition(tip.matrixWorld).distanceTo(dial.position) < 0.1;
+      new THREE.Vector3().setFromMatrixPosition(tip.matrixWorld).distanceTo(dial.position) < 0.12;
   });
   c.addEventListener('select', e => {
     if (usedForDial || (dialGrab && e.data?.handedness === 'right')) return;
     // With hands, start at the pinching fingers; with controllers, at the controller
     const tip = e.data?.hand && renderer.xr.getHand(i).joints['index-finger-tip'];
+    if (!pinchMode) {
+      // Beam mode: hands use the open palm instead; a controller trigger fires the beam
+      if (!e.data?.hand) queue.push({left:10, wait:0, aim:() => ({
+        pos:new THREE.Vector3().setFromMatrixPosition(c.matrixWorld),
+        dir:new THREE.Vector3(0,0,-1).transformDirection(c.matrixWorld)})});
+      return;
+    }
     const p = new THREE.Vector3().setFromMatrixPosition((tip || c).matrixWorld);
     const d = new THREE.Vector3(0,0,-1).transformDirection(c.matrixWorld);
     spawn(p.addScaledVector(d,0.12), d.multiplyScalar(0.35));
@@ -282,7 +289,7 @@ function updateDial() {
   const wasPinching = pinching;
   pinching = gap < (pinching ? 0.04 : 0.025);
   if (!pinching) dialGrab = false;
-  else if (!wasPinching && dial.visible && point.distanceTo(center) < 0.08) {
+  else if (!wasPinching && dial.visible && point.distanceTo(center) < 0.055) {
     dialGrab = true;
     dialAngle = null;
   }
@@ -297,6 +304,98 @@ function updateDial() {
     drawDial();
   }
   dialAngle = angle;
+}
+
+// Switch above the dial. ON: pinch makes one bubble. OFF: open palm fires a beam
+let pinchMode = true, switchTouched = false, switchTime = 0;
+const switchCanvas = document.createElement('canvas');
+switchCanvas.width = 256; switchCanvas.height = 128;
+const switchMap = new THREE.CanvasTexture(switchCanvas);
+switchMap.colorSpace = THREE.SRGBColorSpace;
+const toggle = new THREE.Mesh(new THREE.PlaneGeometry(0.07,0.035),
+  new THREE.MeshBasicMaterial({map:switchMap, transparent:true, side:THREE.DoubleSide}));
+toggle.position.set(0, 0.07, 0);
+dial.add(toggle);
+function drawSwitch() {
+  const g = switchCanvas.getContext('2d');
+  g.clearRect(0,0,256,128);
+  g.fillStyle = pinchMode ? '#087f8c' : '#b34700';
+  g.beginPath(); g.roundRect(4,4,248,120,60); g.fill();
+  g.fillStyle = '#fff';
+  g.beginPath(); g.arc(pinchMode ? 192 : 64, 64, 50, 0, Math.PI*2); g.fill();
+  g.font = 'bold 40px sans-serif'; g.textAlign = 'center';
+  g.fillText(pinchMode ? 'PINCH' : 'BEAM', pinchMode ? 74 : 182, 78);
+  switchMap.needsUpdate = true;
+}
+drawSwitch();
+// Tap with the right index finger
+function updateSwitch(time) {
+  const tip = jointPos(handBySide('right'), 'index-finger-tip');
+  if (!dial.visible || !tip || dialGrab) { switchTouched = false; return; }
+  const l = toggle.worldToLocal(tip);
+  const inside = Math.abs(l.x) < 0.035 && Math.abs(l.y) < 0.02;
+  const near = inside && Math.abs(l.z) < (switchTouched ? 0.035 : 0.015);
+  if (near && !switchTouched && time - switchTime > 700) {
+    pinchMode = !pinchMode;
+    switchTime = time;
+    queue.length = 0;
+    drawSwitch();
+  }
+  switchTouched = near;
+}
+
+// Repulsor beam: 10 bubbles, one after another
+const queue = [];  // pending beams
+const charge = [{t:0, ready:true}, {t:0, ready:true}];
+const muzzle = new THREE.Sprite(new THREE.SpriteMaterial({map:glowMap, color:0x99eeff,
+  transparent:true, blending:THREE.AdditiveBlending, depthWrite:false}));
+muzzle.visible = false;
+scene.add(muzzle);
+// Where a hand's palm is and which way it faces
+function palm(hand) {
+  const w = jointPos(hand,'wrist'), i = jointPos(hand,'index-finger-phalanx-proximal');
+  const q = jointPos(hand,'pinky-finger-phalanx-proximal'), m = jointPos(hand,'middle-finger-phalanx-proximal');
+  if (!w || !i || !q || !m) return null;
+  const a = i.clone().sub(w), b = q.clone().sub(w);
+  const dir = hand.userData.side === 'left' ? b.cross(a) : a.cross(b);
+  const open = ['index','middle','ring','pinky'].every(f => {
+    const tip = jointPos(hand, f+'-finger-tip'), base = jointPos(hand, f+'-finger-phalanx-proximal');
+    return tip && base && tip.distanceTo(w) > base.distanceTo(w)*1.5;
+  });
+  return {pos:w.lerp(m,0.6), dir:dir.normalize(), open};
+}
+function updateBeam(dt) {
+  const cam = renderer.xr.getCamera();
+  const head = new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld);
+  const look = new THREE.Vector3(0,0,-1).transformDirection(cam.matrixWorld);
+  muzzle.visible = false;
+  for (let h=0;h<2;h++) {
+    const hand = renderer.xr.getHand(h), c = charge[h];
+    const p = hand.visible && palm(hand);
+    // Iron Man pose: hand open, held out, palm facing away from you
+    const pose = !pinchMode && p && p.open && p.dir.dot(look) > 0.6 && p.pos.distanceTo(head) > 0.3;
+    if (!pose) { c.t = 0; c.ready = true; continue; }
+    if (!c.ready) continue;
+    c.t += dt;
+    muzzle.visible = true;
+    muzzle.position.copy(p.pos).addScaledVector(p.dir, 0.04);
+    muzzle.scale.setScalar(0.05 + c.t*0.4);
+    if (c.t > 0.35) {
+      c.ready = false;  // close or lower the hand to fire again
+      queue.push({left:10, wait:0, aim:() => hand.visible && palm(hand)});
+    }
+  }
+  for (let i=queue.length-1;i>=0;i--) {
+    const q = queue[i];
+    q.wait -= dt;
+    if (q.wait > 0) continue;
+    const p = q.aim();
+    if (!p) { queue.splice(i,1); continue; }
+    spawn(p.pos.clone().addScaledVector(p.dir,0.1), p.dir.clone().multiplyScalar(1.4));
+    flashes.push({pos:p.pos.clone(), color:new THREE.Color(0x99eeff), life:0.4});
+    q.wait = 0.09;
+    if (--q.left === 0) queue.splice(i,1);
+  }
 }
 
 // Smooth invisible hand shape: small spheres along each finger bone
@@ -381,6 +480,8 @@ function loop(time, frame) {
     updateSurfaces(frame);
     updateHands();
     updateDial();
+    updateSwitch(time);
+    updateBeam(dt);
     tick++;
     started ||= time;
     // No room data after 4 seconds: ask the headset to scan the room
@@ -447,7 +548,7 @@ document.getElementById('start').onclick = async () => {
       optionalFeatures:['plane-detection','mesh-detection','hand-tracking']
     });
     renderer.xr.setReferenceSpaceType('local-floor');
-    session.addEventListener('end', () => { surfaces.forEach(s => scene.remove(s.mesh)); surfaces.clear(); started = 0; asked = false; });
+    session.addEventListener('end', () => { surfaces.forEach(s => scene.remove(s.mesh)); surfaces.clear(); queue.length = 0; started = 0; asked = false; });
     await renderer.xr.setSession(session);
   } catch (e) {
     msg.textContent = 'Could not start. Open this over https in the Quest Browser. ' + e.message;
