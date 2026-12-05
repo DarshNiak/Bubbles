@@ -27,7 +27,8 @@ const msg = document.getElementById('msg');
 const geo = new THREE.SphereGeometry(1, 20, 12);
 const bubbles = [], surfaces = new Map(), inputs = [];
 const ray = new THREE.Raycaster();
-const hidden = new THREE.MeshBasicMaterial({side:THREE.DoubleSide});
+// Invisible, but still hides virtual things behind it
+const hidden = new THREE.MeshBasicMaterial({side:THREE.DoubleSide, colorWrite:false});
 
 // Soft round gradient, shared by every bubble's halo
 const glowCanvas = document.createElement('canvas');
@@ -56,6 +57,31 @@ function burst(pos, color) {
   m.userData = {vel, life:1};
   scene.add(m);
   sparks.push(m);
+}
+
+// Big wall explosion: bright core, wide coloured shell and a glitter ring
+function firework(pos, normal) {
+  const hue = Math.random();
+  const layer = (count, speed, size, life, h) => {
+    const pts = [], vel = [];
+    for (let i=0;i<count;i++) {
+      const v = new THREE.Vector3().randomDirection();
+      if (v.dot(normal) < 0) v.reflect(normal); // fly out into the room, not into the wall
+      vel.push(v.multiplyScalar(speed*(0.7+Math.random()*0.5)));
+      pts.push(pos.clone());
+    }
+    const m = new THREE.Points(new THREE.BufferGeometry().setFromPoints(pts),
+      new THREE.PointsMaterial({map:glowMap, color:new THREE.Color().setHSL(h%1,1,0.65), size,
+        transparent:true, blending:THREE.AdditiveBlending, depthWrite:false}));
+    m.frustumCulled = false;
+    m.userData = {vel, life, gravity:0.5, drag:1.5};
+    scene.add(m);
+    sparks.push(m);
+  };
+  layer(1, 0, 0.7, 0.35, hue);          // flash
+  layer(160, 1.8, 0.06, 1.8, hue);      // outer shell
+  layer(90, 1.0, 0.05, 1.5, hue+0.33);  // inner shell
+  layer(60, 2.3, 0.025, 2.2, hue+0.66); // glitter
 }
 
 // Slow colour shifting, breathing halo, gentle grow-in
@@ -95,15 +121,48 @@ function spawn(pos, vel) {
 for (let i=0;i<2;i++) {
   for (const obj of [renderer.xr.getController(i), renderer.xr.getHand(i)]) scene.add(obj);
   const c = renderer.xr.getController(i);
-  c.addEventListener('select', () => {
-    const p = new THREE.Vector3().setFromMatrixPosition(c.matrixWorld);
+  c.addEventListener('select', e => {
+    // With hands, start at the pinching fingers; with controllers, at the controller
+    const tip = e.data?.hand && renderer.xr.getHand(i).joints['index-finger-tip'];
+    const p = new THREE.Vector3().setFromMatrixPosition((tip || c).matrixWorld);
     const d = new THREE.Vector3(0,0,-1).transformDirection(c.matrixWorld);
-    spawn(p.addScaledVector(d,0.15), d.multiplyScalar(0.35));
+    spawn(p.addScaledVector(d,0.12), d.multiplyScalar(0.35));
   });
   inputs.push(c, renderer.xr.getHand(i));
 }
 
-// Real room geometry (invisible, used only for collisions)
+// Smooth invisible hand shape: small spheres along each finger bone
+const handShape = new THREE.InstancedMesh(new THREE.SphereGeometry(1,10,8), hidden, 600);
+handShape.frustumCulled = false;
+handShape.renderOrder = -1;
+scene.add(handShape);
+const fingers = ['thumb','index-finger','middle-finger','ring-finger','pinky-finger'].map(f =>
+  ['wrist', ...['metacarpal','phalanx-proximal','phalanx-intermediate','phalanx-distal','tip']
+    .filter(j => !(f === 'thumb' && j === 'phalanx-intermediate')).map(j => f+'-'+j)]);
+const pa = new THREE.Vector3(), pb = new THREE.Vector3(), dummy = new THREE.Object3D();
+function updateHands() {
+  let n = 0;
+  for (let h=0;h<2;h++) {
+    const hand = renderer.xr.getHand(h);
+    if (!hand.visible) continue;
+    for (const chain of fingers) for (let k=1;k<chain.length;k++) {
+      const a = hand.joints[chain[k-1]], b = hand.joints[chain[k]];
+      if (!a?.visible || !b?.visible) continue;
+      pa.setFromMatrixPosition(a.matrixWorld);
+      pb.setFromMatrixPosition(b.matrixWorld);
+      for (let t=0;t<=1;t+=0.2) {
+        dummy.position.lerpVectors(pa, pb, t);
+        dummy.scale.setScalar(THREE.MathUtils.lerp(a.jointRadius||0.01, b.jointRadius||0.01, t));
+        dummy.updateMatrix();
+        handShape.setMatrixAt(n++, dummy.matrix);
+      }
+    }
+  }
+  handShape.count = n;
+  handShape.instanceMatrix.needsUpdate = true;
+}
+
+// Real room geometry (invisible, used for collisions and hiding)
 function updateSurfaces(frame) {
   const space = renderer.xr.getReferenceSpace();
   const found = new Set();
@@ -111,8 +170,12 @@ function updateSurfaces(frame) {
     found.add(item);
     let s = surfaces.get(item);
     if (!s || s.time !== item.lastChangedTime) {
+      if (s) { scene.remove(s.mesh); s.mesh.geometry.dispose(); }
       s = {mesh:new THREE.Mesh(build(), hidden), time:item.lastChangedTime};
       s.mesh.matrixAutoUpdate = false;
+      s.mesh.renderOrder = -1;
+      scene.add(s.mesh);
+      s.isWall = item.semanticLabel === 'wall';
       surfaces.set(item, s);
     }
     const pose = frame.getPose(poseSpace, space);
@@ -133,14 +196,17 @@ function updateSurfaces(frame) {
     g.setIndex(idx);
     return g;
   }));
-  for (const k of surfaces.keys()) if (!found.has(k)) surfaces.delete(k);
+  for (const [k,s] of surfaces) if (!found.has(k)) {
+    scene.remove(s.mesh); s.mesh.geometry.dispose(); surfaces.delete(k);
+  }
 }
 
-let tick = 0, last = 0, timer = 0, started = 0, asked = false;
+let tick = 0, last = 0, started = 0, asked = false;
 function loop(time, frame) {
   const dt = Math.min((time-last)/1000, 0.05); last = time;
   if (frame) {
     updateSurfaces(frame);
+    updateHands();
     tick++;
     started ||= time;
     // No room data after 4 seconds: ask the headset to scan the room
@@ -148,20 +214,14 @@ function loop(time, frame) {
       asked = true;
       frame.session.initiateRoomCapture?.().catch(()=>{});
     }
-    const head = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
-    timer += dt;
-    if (timer > 1.2) {
-      timer = 0;
-      const p = new THREE.Vector3((Math.random()-0.5)*1.5, -0.3, (Math.random()-0.5)*1.5).add(head);
-      spawn(p, new THREE.Vector3((Math.random()-0.5)*0.2, 0.08, (Math.random()-0.5)*0.2));
-    }
     const tips = inputs.map(o => o.joints ? o.joints['index-finger-tip'] : o)
       .filter(o => o && o.visible)
       .map(o => new THREE.Vector3().setFromMatrixPosition(o.matrixWorld));
     const walls = [...surfaces.values()].map(s => s.mesh);
+    const realWalls = [...surfaces.values()].filter(s => s.isWall).map(s => s.mesh);
     for (let i=bubbles.length-1;i>=0;i--) {
       const b = bubbles[i], {r,v} = b.userData;
-      if (tips.some(t => t.distanceTo(b.position) < r+0.02)) {
+      if (b.userData.age > 0.5 && tips.some(t => t.distanceTo(b.position) < r+0.02)) {
         burst(b.position, b.material.color);
         scene.remove(b); bubbles.splice(i,1); continue;
       }
@@ -174,6 +234,14 @@ function loop(time, frame) {
       ray.far = r + speed*0.15; // look ahead, since checks are spaced out
       // Wall checks are costly, so each bubble is checked every 6th frame
       const hit = (tick+i)%6 === 0 && ray.intersectObjects(walls, false)[0];
+      // Walls explode; furniture, floor and ceiling still bounce
+      const wallHit = (tick+i)%6 === 0 && ray.intersectObjects(realWalls, false)[0];
+      if (wallHit && (!hit || wallHit.distance <= hit.distance + 0.1)) {
+        const n = wallHit.face.normal.clone().transformDirection(wallHit.object.matrixWorld);
+        if (n.dot(v) > 0) n.negate();
+        firework(wallHit.point.clone().addScaledVector(n, 0.08), n);
+        scene.remove(b); bubbles.splice(i,1); continue;
+      }
       if (hit) {
         const n = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);
         if (n.dot(v) > 0) n.negate();
@@ -185,9 +253,11 @@ function loop(time, frame) {
   for (let i=sparks.length-1;i>=0;i--) {
     const m = sparks[i], u = m.userData, a = m.geometry.attributes.position;
     u.life -= dt;
+    // Fireworks slow down and fall
+    if (u.gravity) u.vel.forEach(v => { v.multiplyScalar(1-u.drag*dt); v.y -= u.gravity*dt; });
     u.vel.forEach((v,j) => a.setXYZ(j, a.getX(j)+v.x*dt, a.getY(j)+v.y*dt, a.getZ(j)+v.z*dt));
     a.needsUpdate = true;
-    m.material.opacity = Math.max(u.life, 0);
+    m.material.opacity = THREE.MathUtils.clamp(u.life, 0, 1);
     if (u.life <= 0) { scene.remove(m); m.geometry.dispose(); m.material.dispose(); sparks.splice(i,1); }
   }
   renderer.render(scene, camera);
@@ -199,11 +269,10 @@ document.getElementById('start').onclick = async () => {
   try {
     const session = await navigator.xr.requestSession('immersive-ar', {
       requiredFeatures:['local-floor'],
-      optionalFeatures:['plane-detection','mesh-detection','hand-tracking','depth-sensing'],
-      depthSensing:{usagePreference:['gpu-optimized'], dataFormatPreference:['luminance-alpha','float32']}
+      optionalFeatures:['plane-detection','mesh-detection','hand-tracking']
     });
     renderer.xr.setReferenceSpaceType('local-floor');
-    session.addEventListener('end', () => { surfaces.clear(); started = 0; asked = false; });
+    session.addEventListener('end', () => { surfaces.forEach(s => scene.remove(s.mesh)); surfaces.clear(); started = 0; asked = false; });
     await renderer.xr.setSession(session);
   } catch (e) {
     msg.textContent = 'Could not start. Open this over https in the Quest Browser. ' + e.message;
