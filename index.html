@@ -134,22 +134,18 @@
 
       const side = index.clone().sub(wrist);
       const width = pinky.clone().sub(wrist);
-      let normal = width.cross(side).normalize();
-
-      const head = new THREE.Vector3();
-      head.setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
-      if (normal.dot(head.clone().sub(wrist).normalize()) < 0) {
-        normal.negate();
-      }
+      const normal = width.cross(side).normalize();
+      const head = new THREE.Vector3()
+        .setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
+      const center = wrist.clone().lerp(middle, 0.55);
+      const facing = normal.dot(head.sub(center).normalize());
 
       const up = middle.clone().sub(wrist);
       up.addScaledVector(normal, -up.dot(normal)).normalize();
       const right = up.clone().cross(normal).normalize();
-      const center = wrist.clone()
-        .lerp(middle, 0.55)
-        .addScaledVector(normal, 0.035);
+      center.addScaledVector(normal, 0.035);
 
-      return { normal, up, right, center };
+      return { normal, up, right, center, facing };
     }
 
     function updatePalmSwitch(time) {
@@ -173,12 +169,17 @@
         return;
       }
 
-      palmSwitch.visible = true;
+      palmSwitch.visible = palm.facing > (palmSwitch.visible ? 0.35 : 0.6);
       palmSwitch.position.copy(palm.center);
       palmSwitch.quaternion.setFromRotationMatrix(
         new THREE.Matrix4().makeBasis(palm.right, palm.up, palm.normal)
       );
       palmSwitch.updateMatrixWorld();
+
+      if (!palmSwitch.visible) {
+        switchTouched = false;
+        return;
+      }
 
       const rightIndex = jointPosition(rightHand, 'index-finger-tip');
       if (!rightIndex) {
