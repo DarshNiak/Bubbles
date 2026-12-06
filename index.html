@@ -31,7 +31,8 @@
   <script type="importmap">
     {
       "imports": {
-        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three-mesh-ui": "https://cdn.jsdelivr.net/npm/three-mesh-ui@6.5.4/build/three-mesh-ui.module.js"
       }
     }
   </script>
@@ -41,6 +42,7 @@
 
   <script type="module">
     import * as THREE from 'three';
+    import * as ThreeMeshUI from 'three-mesh-ui';
 
     const enterButton = document.getElementById('enter-mr');
 
@@ -79,43 +81,58 @@
       scene.add(controller);
     }
 
-    const switchCanvas = document.createElement('canvas');
-    switchCanvas.width = 256;
-    switchCanvas.height = 128;
-    const switchTexture = new THREE.CanvasTexture(switchCanvas);
-    switchTexture.colorSpace = THREE.SRGBColorSpace;
+    let palmSwitch = null;
+    let switchLabel = null;
 
-    const palmSwitch = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.12, 0.06),
-      new THREE.MeshBasicMaterial({
-        map: switchTexture,
-        transparent: true,
-        side: THREE.DoubleSide,
-        depthTest: false
-      })
-    );
-    palmSwitch.visible = false;
-    palmSwitch.renderOrder = 10;
-    scene.add(palmSwitch);
-
-    function drawSwitch() {
-      const context = switchCanvas.getContext('2d');
-      context.clearRect(0, 0, switchCanvas.width, switchCanvas.height);
-      context.fillStyle = toggleOn ? '#087f8c' : '#555555';
-      context.beginPath();
-      context.roundRect(4, 4, 248, 120, 60);
-      context.fill();
-      context.fillStyle = '#ffffff';
-      context.beginPath();
-      context.arc(toggleOn ? 192 : 64, 64, 50, 0, Math.PI * 2);
-      context.fill();
-      context.font = 'bold 36px sans-serif';
-      context.textAlign = 'center';
-      context.fillStyle = '#ffffff';
-      context.fillText(toggleOn ? 'ON' : 'OFF', toggleOn ? 74 : 182, 77);
-      switchTexture.needsUpdate = true;
+    function createButton(fontFamily, fontTexture) {
+      const button = new ThreeMeshUI.Block({
+        width: 0.12,
+        height: 0.06,
+        justifyContent: 'center',
+        fontFamily,
+        fontTexture,
+        fontSize: 0.025,
+        borderRadius: 0.015,
+        backgroundColor: new THREE.Color(0x555555),
+        backgroundOpacity: 1
+      });
+      const label = new ThreeMeshUI.Text({ content: 'OFF' });
+      button.add(label);
+      button.setupState({
+        state: 'on',
+        attributes: {
+          backgroundColor: new THREE.Color(0x087f8c),
+          backgroundOpacity: 1
+        }
+      });
+      button.setupState({
+        state: 'off',
+        attributes: {
+          backgroundColor: new THREE.Color(0x555555),
+          backgroundOpacity: 1
+        }
+      });
+      button.setState('off');
+      button.visible = false;
+      button.renderOrder = 10;
+      scene.add(button);
+      return { button, label };
     }
-    drawSwitch();
+
+    async function loadPalmButton() {
+      const fontBase = 'https://cdn.jsdelivr.net/gh/felixmariotto/three-mesh-ui@6.5.4/examples/assets/';
+      const [fontFamily, fontTexture] = await Promise.all([
+        fetch(`${fontBase}Roboto-msdf.json`).then(response => {
+          if (!response.ok) throw new Error(`Font data request failed: ${response.status}`);
+          return response.json();
+        }),
+        new THREE.TextureLoader().loadAsync(`${fontBase}Roboto-msdf.png`)
+      ]);
+      const button = createButton(fontFamily, fontTexture);
+      palmSwitch = button.button;
+      switchLabel = button.label;
+    }
+    loadPalmButton().catch(error => console.error('Could not load the palm button:', error));
 
     function jointPosition(hand, name) {
       const joint = hand?.joints?.[name];
@@ -149,6 +166,8 @@
     }
 
     function updatePalmSwitch(time) {
+      if (!palmSwitch) return;
+
       let leftHand = null;
       let rightHand = null;
 
@@ -195,13 +214,15 @@
       if (touching && !switchTouched && time - lastSwitchTap > 700) {
         toggleOn = !toggleOn;
         lastSwitchTap = time;
-        drawSwitch();
+        switchLabel.set({ content: toggleOn ? 'ON' : 'OFF' });
+        palmSwitch.setState(toggleOn ? 'on' : 'off');
       }
       switchTouched = touching;
     }
 
     renderer.setAnimationLoop((time, frame) => {
       if (frame) updatePalmSwitch(time);
+      ThreeMeshUI.update();
       renderer.render(scene, camera);
     });
 
