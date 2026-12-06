@@ -10,20 +10,84 @@
       margin: 0;
       display: grid;
       place-items: center;
+      font-family: sans-serif;
     }
+
+    button {
+      font-size: 24px;
+      padding: 16px 32px;
+      position: relative;
+      z-index: 1;
+    }
+
+    canvas {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+    }
+
   </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"
+      }
+    }
+  </script>
 </head>
 <body>
   <button id="enter-mr" type="button">Enter Mixed Reality</button>
 
   <script type="module">
+    import * as THREE from 'three';
+
     const enterButton = document.getElementById('enter-mr');
+
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      alpha: true
+    });
+    renderer.setPixelRatio(window.devicePixelRatio);
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.xr.enabled = true;
+    renderer.xr.setFramebufferScaleFactor(1.2);
+    renderer.xr.setFoveation(0.3);
+    renderer.setAnimationLoop(() => {
+      renderer.render(scene, camera);
+    });
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(
+      70,
+      window.innerWidth / window.innerHeight,
+      0.05,
+      30
+    );
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
 
     enterButton.addEventListener('click', async () => {
       if (!navigator.xr) return;
-      await navigator.xr.requestSession('immersive-ar', {
-        requiredFeatures: ['local-floor']
-      }).catch(() => {});
+
+      try {
+        const supported = await navigator.xr.isSessionSupported('immersive-ar');
+        if (!supported) return;
+
+        const session = await navigator.xr.requestSession('immersive-ar', {
+          requiredFeatures: ['local-floor']
+        });
+
+        renderer.xr.setReferenceSpaceType('local-floor');
+        await renderer.xr.setSession(session);
+      } catch (error) {
+        console.error(error);
+      }
     });
   </script>
 </body>
