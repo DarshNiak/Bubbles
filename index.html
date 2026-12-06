@@ -1,255 +1,841 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Mixed Reality</title>
-  <style>
-    body {
-      min-height: 100vh;
-      margin: 0;
-      display: grid;
-      place-items: center;
-      font-family: sans-serif;
-    }
-
-    button {
-      font-size: 24px;
-      padding: 16px 32px;
-      position: relative;
-      z-index: 1;
-    }
-
-    canvas {
-      position: fixed;
-      inset: 0;
-      width: 100%;
-      height: 100%;
-    }
-
-  </style>
-  <script type="importmap">
-    {
-      "imports": {
-        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
-        "three-mesh-ui": "https://cdn.jsdelivr.net/npm/three-mesh-ui@6.5.4/build/three-mesh-ui.module.js"
-      }
-    }
-  </script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Room Bubbles</title>
+<style>body{font-family:sans-serif;text-align:center;padding:40px 16px}button{font-size:24px;padding:16px 32px}</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"}}</script>
 </head>
 <body>
-  <button id="enter-mr" type="button">Enter Mixed Reality</button>
+<h1>Room Bubbles</h1>
+<p>Pull the trigger or pinch to blow a bubble. Touch bubbles to pop them.</p>
+<button id="start">Start mixed reality</button>
+<p id="msg"></p>
+<script type="module">
+import * as THREE from 'three';
 
-  <script type="module">
-    import * as THREE from 'three';
-    import * as ThreeMeshUI from 'three-mesh-ui';
+const renderer = new THREE.WebGLRenderer({antialias:true, alpha:true});
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setFramebufferScaleFactor(1.2); // sharper picture
+renderer.xr.setFoveation(0.3);             // less blur at the edges of view
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(70, innerWidth/innerHeight, 0.05, 30);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x445566, 3));
 
-    const enterButton = document.getElementById('enter-mr');
+const msg = document.getElementById('msg');
+const geo = new THREE.SphereGeometry(1, 20, 12);
+const bubbles = [], surfaces = new Map(), inputs = [];
+const ray = new THREE.Raycaster();
+// Invisible, but still hides virtual things behind it
+const hidden = new THREE.MeshBasicMaterial({side:THREE.DoubleSide, colorWrite:false});
 
-    const renderer = new THREE.WebGLRenderer({
-      antialias: true,
-      alpha: true
-    });
-    renderer.setPixelRatio(window.devicePixelRatio);
-    renderer.setSize(window.innerWidth, window.innerHeight);
-    renderer.xr.enabled = true;
-    renderer.xr.setFramebufferScaleFactor(1.2);
-    renderer.xr.setFoveation(0.3);
-    document.body.appendChild(renderer.domElement);
+// Soft round gradient, shared by every bubble's halo
+const glowCanvas = document.createElement('canvas');
+glowCanvas.width = glowCanvas.height = 128;
+const g2d = glowCanvas.getContext('2d');
+const grad = g2d.createRadialGradient(64,64,0,64,64,64);
+grad.addColorStop(0, 'rgba(255,255,255,0.6)');
+grad.addColorStop(0.4, 'rgba(255,255,255,0.35)');
+grad.addColorStop(1, 'rgba(255,255,255,0)');
+g2d.fillStyle = grad;
+g2d.fillRect(0,0,128,128);
+const glowMap = new THREE.CanvasTexture(glowCanvas);
 
-    const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(
-      70,
-      window.innerWidth / window.innerHeight,
-      0.05,
-      30
-    );
+const sparks = [];
+// Burst of glowing dust when a bubble pops
+function burst(pos, color) {
+  const pts = [], vel = [];
+  for (let i=0;i<24;i++) {
+    pts.push(pos.clone());
+    vel.push(new THREE.Vector3().randomDirection().multiplyScalar(0.1+Math.random()*0.3));
+  }
+  const m = new THREE.Points(new THREE.BufferGeometry().setFromPoints(pts),
+    new THREE.PointsMaterial({map:glowMap, color, size:0.03, transparent:true,
+      blending:THREE.AdditiveBlending, depthWrite:false}));
+  m.frustumCulled = false;
+  m.userData = {vel, life:1};
+  scene.add(m);
+  sparks.push(m);
+}
 
-    let toggleOn = false;
-    let switchTouched = false;
-    let lastSwitchTap = -1000;
+// Sharp spark: solid white-hot centre with only a thin soft edge
+const sparkCanvas = document.createElement('canvas');
+sparkCanvas.width = sparkCanvas.height = 64;
+const sg = sparkCanvas.getContext('2d');
+const sgrad = sg.createRadialGradient(32,32,0,32,32,32);
+sgrad.addColorStop(0, 'rgba(255,255,255,1)');
+sgrad.addColorStop(0.35, 'rgba(255,255,255,1)');
+sgrad.addColorStop(0.5, 'rgba(255,255,255,0.35)');
+sgrad.addColorStop(1, 'rgba(255,255,255,0)');
+sg.fillStyle = sgrad;
+sg.fillRect(0,0,64,64);
+const sparkMap = new THREE.CanvasTexture(sparkCanvas);
 
-    const handObjects = [renderer.xr.getHand(0), renderer.xr.getHand(1)];
-    for (let i = 0; i < handObjects.length; i++) {
-      const hand = handObjects[i];
-      scene.add(hand);
+// Big wall explosion: bright core, wide coloured shell and a glitter ring
+function firework(pos, normal) {
+  const hue = Math.random();
+  flashes.push({pos:pos.clone().addScaledVector(normal,0.2), color:new THREE.Color().setHSL(hue,1,0.6), life:1.5});
+  const layer = (count, speed, size, life, h) => {
+    const pts = [], vel = [];
+    for (let i=0;i<count;i++) {
+      const v = new THREE.Vector3().randomDirection();
+      if (v.dot(normal) < 0) v.reflect(normal); // fly out into the room, not into the wall
+      vel.push(v.multiplyScalar(speed*(0.7+Math.random()*0.5)));
+      pts.push(pos.clone());
+    }
+    const m = new THREE.Points(new THREE.BufferGeometry().setFromPoints(pts),
+      new THREE.PointsMaterial({map:count > 1 ? sparkMap : glowMap, color:new THREE.Color().setHSL(h%1,1,0.65), size,
+        transparent:true, blending:THREE.AdditiveBlending, depthWrite:false}));
+    m.frustumCulled = false;
+    m.userData = {vel, life, gravity:0.5, drag:1.5};
+    if (count > 1) {
+      // thin streak behind every spark: bright at the head, fading at the tail
+      const c = m.material.color, colors = [];
+      for (let i=0;i<count;i++) colors.push(c.r,c.g,c.b, 0,0,0);
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(pts.flatMap(q => [q.x,q.y,q.z,q.x,q.y,q.z]), 3));
+      g.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+      const trail = new THREE.LineSegments(g, new THREE.LineBasicMaterial({vertexColors:true,
+        transparent:true, blending:THREE.AdditiveBlending, depthWrite:false}));
+      trail.frustumCulled = false;
+      m.add(trail);
+      m.userData.trail = trail;
+    }
+    scene.add(m);
+    sparks.push(m);
+  };
+  layer(1, 0, 0.45, 0.2, hue);          // short soft flash
+  layer(160, 1.8, 0.028, 1.8, hue);      // outer shell
+  layer(90, 1.0, 0.022, 1.5, hue+0.33);  // inner shell
+  layer(60, 2.3, 0.012, 2.2, hue+0.66); // glitter
+}
 
-      const controller = renderer.xr.getController(i);
-      controller.addEventListener('connected', event => {
-        hand.userData.handedness = event.data?.handedness;
+// Slow colour shifting, breathing halo, gentle grow-in
+function shimmer(b, time, dt) {
+  const u = b.userData;
+  u.age = (u.age || 0) + dt;
+  u.hue ??= Math.random();
+  const t = time/1000, h = (u.hue + t*0.04) % 1;
+  b.material.color.setHSL(h, 0.9, 0.65);
+  b.material.emissive.copy(b.material.color);
+  b.material.emissiveIntensity = (0.6 + 0.25*Math.sin(t*2 + u.hue*20)) * brightness;
+  b.material.opacity = THREE.MathUtils.clamp(0.7*brightness, 0.3, 0.85);
+  const halo = b.children[0];
+  halo.material.color.setHSL((h+0.12)%1, 0.9, 0.6);
+  halo.material.opacity = Math.min(brightness, 1);
+  halo.scale.setScalar(4 + 0.6*Math.sin(t*1.5 + u.hue*20));
+  b.scale.setScalar(u.r * Math.min(u.age*2, 1));
+}
+
+function spawn(pos, vel) {
+  if (bubbles.length >= 30) scene.remove(bubbles.shift());
+  const b = new THREE.Mesh(geo, new THREE.MeshPhongMaterial({
+    color:new THREE.Color().setHSL(Math.random(),0.8,0.7),
+    transparent:true, opacity:0.7, shininess:200, depthWrite:false}));
+  b.material.emissive.copy(b.material.color);
+  b.material.emissiveIntensity = 0.6; // self-glow strength
+  b.userData = {r:0.04+Math.random()*0.05, v:vel};
+  b.scale.setScalar(b.userData.r);
+  b.position.copy(pos);
+  const halo = new THREE.Sprite(new THREE.SpriteMaterial({
+    map:glowMap, color:b.material.color, transparent:true,
+    blending:THREE.AdditiveBlending, depthWrite:false}));
+  halo.scale.setScalar(4); // halo size compared with the bubble radius
+  b.add(halo);
+  scene.add(b);
+  bubbles.push(b);
+}
+
+for (let i=0;i<2;i++) {
+  for (const obj of [renderer.xr.getController(i), renderer.xr.getHand(i)]) scene.add(obj);
+  const c = renderer.xr.getController(i);
+  let usedForDial = false;
+  const hand = renderer.xr.getHand(i);
+  c.addEventListener('connected', e => { hand.userData.side = e.data.handedness; });
+  c.addEventListener('selectstart', e => {
+    const tip = e.data?.hand && hand.joints['index-finger-tip'];
+    usedForDial = !!tip && e.data.handedness === 'right' && dial.visible &&
+      new THREE.Vector3().setFromMatrixPosition(tip.matrixWorld).distanceTo(dial.position) < 0.12;
+  });
+  c.addEventListener('select', e => {
+    if (usedForDial || (dialGrab && e.data?.handedness === 'right')) return;
+    if (e.data?.hand && e.data.handedness === 'left' && starToggle.visible &&
+        jointPos(hand,'index-finger-tip')?.distanceTo(starToggle.position) < 0.1) return;
+    // With hands, start at the pinching fingers; with controllers, at the controller
+    const tip = e.data?.hand && renderer.xr.getHand(i).joints['index-finger-tip'];
+    if (!pinchMode) {
+      // Beam mode: hands use the open palm instead; a controller trigger fires the beam
+      if (!e.data?.hand) queue.push({left:10, wait:0, aim:() => ({
+        pos:new THREE.Vector3().setFromMatrixPosition(c.matrixWorld),
+        dir:new THREE.Vector3(0,0,-1).transformDirection(c.matrixWorld)})});
+      return;
+    }
+    const p = new THREE.Vector3().setFromMatrixPosition((tip || c).matrixWorld);
+    const d = new THREE.Vector3(0,0,-1).transformDirection(c.matrixWorld);
+    spawn(p.addScaledVector(d,0.12), d.multiplyScalar(0.35));
+  });
+  inputs.push(c, renderer.xr.getHand(i));
+}
+
+// Coloured light cast by bubbles and explosions onto the scanned room
+const ROOM_GLOW = 0.35;  // brightness of the light on real surfaces
+const MAX_LIGHTS = 20;
+const flashes = [];
+const lightPos = Array.from({length:MAX_LIGHTS}, () => new THREE.Vector3());
+const lightCol = Array.from({length:MAX_LIGHTS}, () => new THREE.Color(0,0,0));
+const lightCount = {value:0};
+const roomLight = new THREE.ShaderMaterial({
+  uniforms:{lightPos:{value:lightPos}, lightCol:{value:lightCol}, lightCount},
+  vertexShader:`
+    varying vec3 vWorld;
+    void main() {
+      vec4 w = modelMatrix * vec4(position,1.0);
+      vWorld = w.xyz;
+      gl_Position = projectionMatrix * viewMatrix * w;
+    }`,
+  fragmentShader:`
+    uniform vec3 lightPos[${MAX_LIGHTS}];
+    uniform vec3 lightCol[${MAX_LIGHTS}];
+    uniform int lightCount;
+    varying vec3 vWorld;
+    void main() {
+      vec3 n = normalize(cross(dFdx(vWorld), dFdy(vWorld)));
+      if (dot(n, cameraPosition - vWorld) < 0.0) n = -n;
+      vec3 sum = vec3(0.0);
+      for (int i=0;i<${MAX_LIGHTS};i++) {
+        if (i >= lightCount) break;
+        vec3 L = lightPos[i] - vWorld;
+        float d2 = dot(L,L);
+        float facing = max(dot(n, L*inversesqrt(d2+0.0001)), 0.0);
+        float fade = max(1.0 - d2/4.0, 0.0);   // reaches about 2 metres
+        sum += lightCol[i] * (0.25 + 0.75*facing) * fade*fade / (1.0 + d2*8.0);
+      }
+      // tiny noise prevents visible bands in a dark room
+      float noise = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898,78.233)))*43758.5453);
+      gl_FragColor = vec4(max(sum + (noise-0.5)/255.0, 0.0), 0.0);
+    }`,
+  transparent:true, depthWrite:false, side:THREE.DoubleSide,
+  // add light on top of passthrough
+  blending:THREE.CustomBlending, blendSrc:THREE.OneFactor, blendDst:THREE.OneFactor,
+  blendSrcAlpha:THREE.ZeroFactor, blendDstAlpha:THREE.OneFactor,
+  polygonOffset:true, polygonOffsetFactor:-1, polygonOffsetUnits:-1
+});
+
+function updateRoomLight(dt) {
+  let n = 0;
+  const add = (pos, color, power) => {
+    if (n >= MAX_LIGHTS) return;
+    lightPos[n].copy(pos);
+    lightCol[n].copy(color).multiplyScalar(power);
+    n++;
+  };
+  for (let i=flashes.length-1;i>=0;i--) {
+    const f = flashes[i];
+    f.life -= dt;
+    if (f.life <= 0) flashes.splice(i,1);
+    else add(f.pos, f.color, ROOM_GLOW*6*(f.life/1.5)**2);
+  }
+  // a few falling stars light up the room around them
+  let rainLights = 0;
+  for (const d of drops) {
+    if (rainLights >= 10) break;
+    if (d.live) { add(d.pos, d.color, ROOM_GLOW*0.8); rainLights++; }
+  }
+  // newest bubbles first; bigger and brighter bubbles cast more light
+  for (let i=bubbles.length-1;i>=0;i--) {
+    const b = bubbles[i];
+    add(b.position, b.material.color, ROOM_GLOW*b.material.emissiveIntensity*(b.scale.x/0.07));
+  }
+  lightCount.value = n;
+  // Use the detailed room mesh if there is one, otherwise the flat planes
+  const hasMesh = [...surfaces.values()].some(s => s.isMesh);
+  for (const s of surfaces.values()) s.mesh.children[0].visible = s.isMesh || !hasMesh;
+}
+
+// Palm dial: look at your left palm, pinch the dial with your right hand and turn
+let brightness = 1;               // 0.1 (dim) to 2 (bright)
+let dialGrab = false, dialAngle = null, pinching = false;
+const dialCanvas = document.createElement('canvas');
+dialCanvas.width = dialCanvas.height = 256;
+const dialMap = new THREE.CanvasTexture(dialCanvas);
+dialMap.colorSpace = THREE.SRGBColorSpace;
+const dial = new THREE.Mesh(new THREE.CircleGeometry(0.045, 48),
+  new THREE.MeshBasicMaterial({map:dialMap, transparent:true, side:THREE.DoubleSide}));
+dial.visible = false;
+scene.add(dial);
+function drawDial() {
+  const g = dialCanvas.getContext('2d');
+  const start = Math.PI*0.75, sweep = Math.PI*1.5, end = start + sweep*(brightness-0.1)/1.9;
+  g.clearRect(0,0,256,256);
+  g.fillStyle = 'rgba(10,15,30,0.8)';
+  g.beginPath(); g.arc(128,128,126,0,Math.PI*2); g.fill();
+  g.lineWidth = 18; g.lineCap = 'round';
+  g.strokeStyle = '#334';
+  g.beginPath(); g.arc(128,128,100,start,start+sweep); g.stroke();
+  g.strokeStyle = '#6ff';
+  g.beginPath(); g.arc(128,128,100,start,end); g.stroke();
+  g.fillStyle = '#fff';
+  g.beginPath(); g.arc(128+100*Math.cos(end), 128+100*Math.sin(end), 15, 0, Math.PI*2); g.fill();
+  g.textAlign = 'center';
+  g.font = 'bold 52px sans-serif'; g.fillText(Math.round(brightness*100)+'%', 128, 142);
+  g.font = '24px sans-serif'; g.fillText('GLOW', 128, 180);
+  dialMap.needsUpdate = true;
+}
+drawDial();
+
+const handBySide = side => [0,1].map(i => renderer.xr.getHand(i))
+  .find(h => h.userData.side === side && h.visible);
+const jointPos = (hand, name) => {
+  const j = hand?.joints[name];
+  return j?.visible ? new THREE.Vector3().setFromMatrixPosition(j.matrixWorld) : null;
+};
+
+function updateDial() {
+  const left = handBySide('left');
+  const wrist = jointPos(left, 'wrist');
+  const index = jointPos(left, 'index-finger-phalanx-proximal');
+  const pinky = jointPos(left, 'pinky-finger-phalanx-proximal');
+  const middle = jointPos(left, 'middle-finger-phalanx-proximal');
+  if (!wrist || !index || !pinky || !middle) {
+    dial.visible = dialGrab = pinching = false;
+    return;
+  }
+  const normal = pinky.clone().sub(wrist).cross(index.clone().sub(wrist)).normalize();
+  const center = wrist.clone().lerp(middle, 0.6).addScaledVector(normal, 0.035);
+  const head = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
+  const facing = normal.dot(head.sub(center).normalize());
+  // show when the palm faces you; stays while being turned
+  dial.visible = dialGrab || facing > (dial.visible ? 0.35 : 0.6);
+
+  // keep the dial flat on the palm, top toward the fingers
+  const up = middle.clone().sub(wrist).addScaledVector(normal, -middle.clone().sub(wrist).dot(normal)).normalize();
+  const side = up.clone().cross(normal);
+  dial.position.copy(center);
+  dial.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(side, up, normal));
+  dial.updateMatrixWorld();
+
+  const right = handBySide('right');
+  const thumbTip = jointPos(right, 'thumb-tip'), indexTip = jointPos(right, 'index-finger-tip');
+  if (!thumbTip || !indexTip) { dialGrab = pinching = false; return; }
+  const gap = thumbTip.distanceTo(indexTip);
+  const point = thumbTip.add(indexTip).multiplyScalar(0.5);
+  const wasPinching = pinching;
+  pinching = gap < (pinching ? 0.04 : 0.025);
+  if (!pinching) dialGrab = false;
+  else if (!wasPinching && dial.visible && point.distanceTo(center) < 0.055) {
+    dialGrab = true;
+    dialAngle = null;
+  }
+  if (!dialGrab) return;
+  const local = dial.worldToLocal(point);
+  if (Math.hypot(local.x, local.y) < 0.008) { dialAngle = null; return; }
+  const angle = Math.atan2(local.y, local.x);
+  if (dialAngle !== null) {
+    const delta = Math.atan2(Math.sin(angle-dialAngle), Math.cos(angle-dialAngle));
+    // clockwise = brighter
+    brightness = THREE.MathUtils.clamp(brightness - delta*1.9/(Math.PI*1.5), 0.1, 2);
+    drawDial();
+  }
+  dialAngle = angle;
+}
+
+// Switch above the dial. ON: pinch makes one bubble. OFF: open palm fires a beam
+let pinchMode = true, switchTouched = false, switchTime = 0;
+const switchCanvas = document.createElement('canvas');
+switchCanvas.width = 256; switchCanvas.height = 128;
+const switchMap = new THREE.CanvasTexture(switchCanvas);
+switchMap.colorSpace = THREE.SRGBColorSpace;
+const toggle = new THREE.Mesh(new THREE.PlaneGeometry(0.07,0.035),
+  new THREE.MeshBasicMaterial({map:switchMap, transparent:true, side:THREE.DoubleSide}));
+toggle.position.set(0, 0.07, 0);
+dial.add(toggle);
+function drawSwitch() {
+  const g = switchCanvas.getContext('2d');
+  g.clearRect(0,0,256,128);
+  g.fillStyle = pinchMode ? '#087f8c' : '#b34700';
+  g.beginPath(); g.roundRect(4,4,248,120,60); g.fill();
+  g.fillStyle = '#fff';
+  g.beginPath(); g.arc(pinchMode ? 192 : 64, 64, 50, 0, Math.PI*2); g.fill();
+  g.font = 'bold 40px sans-serif'; g.textAlign = 'center';
+  g.fillText(pinchMode ? 'PINCH' : 'BEAM', pinchMode ? 74 : 182, 78);
+  switchMap.needsUpdate = true;
+}
+drawSwitch();
+// Tap with the right index finger
+function updateSwitch(time) {
+  const tip = jointPos(handBySide('right'), 'index-finger-tip');
+  if (!dial.visible || !tip || dialGrab) { switchTouched = false; return; }
+  const l = toggle.worldToLocal(tip);
+  const inside = Math.abs(l.x) < 0.035 && Math.abs(l.y) < 0.02;
+  const near = inside && Math.abs(l.z) < (switchTouched ? 0.035 : 0.015);
+  if (near && !switchTouched && time - switchTime > 700) {
+    pinchMode = !pinchMode;
+    switchTime = time;
+    queue.length = 0;
+    drawSwitch();
+  }
+  switchTouched = near;
+}
+
+// Repulsor beam: 10 bubbles, one after another
+const queue = [];  // pending beams
+const charge = [{t:0, ready:true}, {t:0, ready:true}];
+const muzzle = new THREE.Sprite(new THREE.SpriteMaterial({map:glowMap, color:0x99eeff,
+  transparent:true, blending:THREE.AdditiveBlending, depthWrite:false}));
+muzzle.visible = false;
+scene.add(muzzle);
+// Raises the beam toward the fingers, in degrees. Lower it if shots go too high
+const BEAM_LIFT = 45;
+function lift(p) {
+  if (!p) return p;
+  const a = THREE.MathUtils.degToRad(BEAM_LIFT);
+  return {...p, dir:p.dir.clone().multiplyScalar(Math.cos(a)).addScaledVector(p.up, Math.sin(a)).normalize()};
+}
+// Where a hand's palm is and which way it faces
+function palm(hand) {
+  const w = jointPos(hand,'wrist'), i = jointPos(hand,'index-finger-phalanx-proximal');
+  const q = jointPos(hand,'pinky-finger-phalanx-proximal'), m = jointPos(hand,'middle-finger-phalanx-proximal');
+  if (!w || !i || !q || !m) return null;
+  const a = i.clone().sub(w), b = q.clone().sub(w);
+  const dir = hand.userData.side === 'left' ? b.cross(a) : a.cross(b);
+  const open = ['index','middle','ring','pinky'].every(f => {
+    const tip = jointPos(hand, f+'-finger-tip'), base = jointPos(hand, f+'-finger-phalanx-proximal');
+    return tip && base && tip.distanceTo(w) > base.distanceTo(w)*1.5;
+  });
+  dir.normalize();
+  const up = m.clone().sub(w);
+  up.addScaledVector(dir, -up.dot(dir)).normalize(); // toward the fingers, along the palm
+  return {pos:w.lerp(m,0.6), dir, up, open};
+}
+function updateBeam(dt) {
+  const cam = renderer.xr.getCamera();
+  const head = new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld);
+  const look = new THREE.Vector3(0,0,-1).transformDirection(cam.matrixWorld);
+  muzzle.visible = false;
+  for (let h=0;h<2;h++) {
+    const hand = renderer.xr.getHand(h), c = charge[h];
+    const p = hand.visible && palm(hand);
+    // Iron Man pose: hand open, held out, palm facing away from you
+    const pose = !pinchMode && p && p.open && p.dir.dot(look) > 0.6 && p.pos.distanceTo(head) > 0.3;
+    if (!pose) { c.t = 0; c.ready = true; continue; }
+    if (!c.ready) continue;
+    c.t += dt;
+    muzzle.visible = true;
+    muzzle.position.copy(p.pos).addScaledVector(p.dir, 0.04);
+    muzzle.scale.setScalar(0.05 + c.t*0.4);
+    if (c.t > 0.35) {
+      c.ready = false;  // close or lower the hand to fire again
+      queue.push({left:10, wait:0, aim:() => hand.visible && lift(palm(hand))});
+    }
+  }
+  for (let i=queue.length-1;i>=0;i--) {
+    const q = queue[i];
+    q.wait -= dt;
+    if (q.wait > 0) continue;
+    const p = q.aim();
+    if (!p) { queue.splice(i,1); continue; }
+    spawn(p.pos.clone().addScaledVector(p.dir,0.1), p.dir.clone().multiplyScalar(1.4));
+    bubbles[bubbles.length-1].userData.beam = true;
+    flashes.push({pos:p.pos.clone(), color:new THREE.Color(0x99eeff), life:0.4});
+    q.wait = 0.09;
+    if (--q.left === 0) queue.splice(i,1);
+  }
+}
+
+// Right palm switch: stars on the ceiling. Tap with the left index finger
+let starsOn = false, starTouched = false, starTapTime = 0;
+let stars = null, starKey = null, starFade = 0;
+const starCanvas = document.createElement('canvas');
+starCanvas.width = 256; starCanvas.height = 128;
+const starSwitchMap = new THREE.CanvasTexture(starCanvas);
+starSwitchMap.colorSpace = THREE.SRGBColorSpace;
+const starToggle = new THREE.Mesh(new THREE.PlaneGeometry(0.07,0.035),
+  new THREE.MeshBasicMaterial({map:starSwitchMap, transparent:true, side:THREE.DoubleSide}));
+starToggle.visible = false;
+scene.add(starToggle);
+function drawStarSwitch() {
+  const g = starCanvas.getContext('2d');
+  g.clearRect(0,0,256,128);
+  g.fillStyle = starsOn ? '#3b3f9e' : '#444';
+  g.beginPath(); g.roundRect(4,4,248,120,60); g.fill();
+  g.fillStyle = '#fff';
+  g.beginPath(); g.arc(starsOn ? 192 : 64, 64, 50, 0, Math.PI*2); g.fill();
+  g.font = 'bold 36px sans-serif'; g.textAlign = 'center';
+  g.fillText('STARS', starsOn ? 74 : 182, 77);
+  starSwitchMap.needsUpdate = true;
+}
+drawStarSwitch();
+function updateStarSwitch(time) {
+  const right = handBySide('right');
+  const p = right && palm(right);
+  if (!p) { starToggle.visible = starTouched = false; return; }
+  const head = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
+  const facing = p.dir.dot(head.sub(p.pos).normalize());
+  starToggle.visible = facing > (starToggle.visible ? 0.35 : 0.6);
+  starToggle.position.copy(p.pos).addScaledVector(p.dir, 0.035);
+  starToggle.quaternion.setFromRotationMatrix(
+    new THREE.Matrix4().makeBasis(p.up.clone().cross(p.dir), p.up, p.dir));
+  starToggle.updateMatrixWorld();
+  const tip = jointPos(handBySide('left'), 'index-finger-tip');
+  if (!starToggle.visible || !tip) { starTouched = false; return; }
+  const l = starToggle.worldToLocal(tip);
+  const near = Math.abs(l.x) < 0.035 && Math.abs(l.y) < 0.02 && Math.abs(l.z) < (starTouched ? 0.035 : 0.015);
+  if (near && !starTouched && time - starTapTime > 700) {
+    starsOn = !starsOn;
+    starTapTime = time;
+    drawStarSwitch();
+  }
+  starTouched = near;
+}
+
+// Realistic night sky: pinpoint stars of mixed brightness and colour, plus a faint Milky Way
+const starMaterial = new THREE.ShaderMaterial({
+  uniforms:{time:{value:0}, fade:{value:0}},
+  vertexShader:`
+    attribute vec3 color; attribute float size; attribute float phase;
+    uniform float time; uniform float fade;
+    varying vec3 vColor;
+    void main() {
+      vec4 mv = modelViewMatrix * vec4(position,1.0);
+      gl_Position = projectionMatrix * mv;
+      float twinkle = 0.8 + 0.2*sin(time*(1.0+fract(phase)*3.0) + phase*6.0);
+      vColor = color * twinkle * fade;
+      gl_PointSize = clamp(size * 2.0 / -mv.z, 1.5, 14.0);
+    }`,
+  fragmentShader:`
+    varying vec3 vColor;
+    void main() {
+      float d = length(gl_PointCoord - 0.5) * 2.0;
+      float core = smoothstep(0.45, 0.1, d);
+      float halo = 0.25 * pow(max(1.0-d, 0.0), 2.0);
+      gl_FragColor = vec4(vColor * (core + halo), 0.0);
+    }`,
+  transparent:true, depthWrite:false,
+  blending:THREE.CustomBlending, blendSrc:THREE.OneFactor, blendDst:THREE.OneFactor,
+  blendSrcAlpha:THREE.ZeroFactor, blendDstAlpha:THREE.OneFactor
+});
+function inside(x, z, poly) {
+  let hit = false;
+  for (let i=0,j=poly.length-1;i<poly.length;j=i++) {
+    const a = poly[i], b = poly[j];
+    if ((a.z > z) !== (b.z > z) && x < (b.x-a.x)*(z-a.z)/(b.z-a.z)+a.x) hit = !hit;
+  }
+  return hit;
+}
+// corners: ceiling outline in world space
+function buildStars(corners) {
+  const y = corners.reduce((t,c) => t+c.y, 0)/corners.length - 0.08;
+  const xs = corners.map(c => c.x), zs = corners.map(c => c.z);
+  const x0 = Math.min(...xs), x1 = Math.max(...xs), z0 = Math.min(...zs), z1 = Math.max(...zs);
+  const pos = [], col = [], size = [], phase = [];
+  const tints = [[0.7,0.8,1], [0.9,0.93,1], [1,1,1], [1,1,1], [1,0.93,0.8], [1,0.8,0.65]];
+  const angle = Math.random()*Math.PI, nx = Math.cos(angle), nz = Math.sin(angle);
+  const add = (count, band, make) => {
+    for (let made=0, tries=0; made<count && tries<count*8; tries++) {
+      let x = x0 + Math.random()*(x1-x0), z = z0 + Math.random()*(z1-z0);
+      if (band) { // pull toward a diagonal strip
+        const off = (x-(x0+x1)/2)*nx + (z-(z0+z1)/2)*nz;
+        const target = (Math.random()+Math.random()+Math.random()-1.5)*0.35;
+        x += (target-off)*nx; z += (target-off)*nz;
+      }
+      if (!inside(x, z, corners)) continue;
+      made++;
+      const [bright, px] = make();
+      const t = tints[Math.floor(Math.random()*tints.length)];
+      pos.push(x,y,z); col.push(t[0]*bright, t[1]*bright, t[2]*bright);
+      size.push(px); phase.push(Math.random()*10);
+    }
+  };
+  // many faint, few bright, like a real sky
+  add(1400, false, () => { const m = Math.random()**4; return [0.25+0.75*m, 2+5*m]; });
+  add(18, false, () => [1, 8+4*Math.random()]);
+  add(1800, true, () => [0.1+0.25*Math.random(), 1.5+Math.random()]);
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos,3));
+  g.setAttribute('color', new THREE.Float32BufferAttribute(col,3));
+  g.setAttribute('size', new THREE.Float32BufferAttribute(size,1));
+  g.setAttribute('phase', new THREE.Float32BufferAttribute(phase,1));
+  starArea = {x0, x1, z0, z1, y};
+  const points = new THREE.Points(g, starMaterial);
+  points.frustumCulled = false;
+  return points;
+}
+function updateStars(frame, time, dt) {
+  starFade = THREE.MathUtils.clamp(starFade + (starsOn ? dt : -dt), 0, 1);
+  starMaterial.uniforms.fade.value = starFade;
+  starMaterial.uniforms.time.value = time/1000;
+  if (stars) stars.visible = starFade > 0;
+  if (!starsOn || starKey === 'ceiling') return;
+  const ceiling = [...(frame.detectedPlanes || [])].find(q => q.semanticLabel === 'ceiling');
+  const pose = ceiling && frame.getPose(ceiling.planeSpace, renderer.xr.getReferenceSpace());
+  if (!pose && stars) return;
+  let corners;
+  if (pose) {
+    const m = new THREE.Matrix4().fromArray(pose.transform.matrix);
+    corners = ceiling.polygon.map(v => new THREE.Vector3(v.x,v.y,v.z).applyMatrix4(m));
+    starKey = 'ceiling';
+  } else {
+    // No ceiling in the room scan: use a 5 x 5 m patch at 2.7 m height
+    const h = new THREE.Vector3().setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
+    corners = [[-1,-1],[1,-1],[1,1],[-1,1]].map(([a,b]) => new THREE.Vector3(h.x+a*2.5, 2.7, h.z+b*2.5));
+    starKey = 'guess';
+  }
+  if (stars) { scene.remove(stars); stars.geometry.dispose(); }
+  stars = buildStars(corners);
+  scene.add(stars);
+}
+
+// Star rain: clap while stars are on to start it, clap again to stop
+const DROPS = 350, TAIL = 8;
+let raining = false, apartTime = -1e9, clapTime = -1e9, starArea = null;
+function updateClap(time) {
+  if (!starsOn) { raining = false; return; }
+  const l = handBySide('left'), r = handBySide('right');
+  const a = l && palm(l), b = r && palm(r);
+  if (!a || !b) return;
+  const d = a.pos.distanceTo(b.pos);
+  if (d > 0.22) apartTime = time;
+  // hands must come together quickly after being apart
+  else if (d < 0.11 && time - apartTime < 600 && time - clapTime > 1000) {
+    raining = !raining;
+    clapTime = time;
+    apartTime = -1e9;
+  }
+}
+const dropColors = [0x9fc4ff, 0xffffff, 0xc9b0ff, 0xffe2b0].map(c => new THREE.Color(c));
+const drops = Array.from({length:DROPS}, (_,i) => ({pos:new THREE.Vector3(), color:dropColors[i%4],
+  speed:0, len:0, wait:0, live:false}));
+const headGeo = new THREE.BufferGeometry(), tailGeo = new THREE.BufferGeometry();
+const attr = (g, name, n, itemSize) => g.setAttribute(name, new THREE.BufferAttribute(new Float32Array(n*itemSize), itemSize));
+attr(headGeo,'position',DROPS,3); attr(headGeo,'color',DROPS,3); attr(headGeo,'size',DROPS,1); attr(headGeo,'phase',DROPS,1);
+attr(tailGeo,'position',DROPS*TAIL*2,3); attr(tailGeo,'color',DROPS*TAIL*2,3);
+const rainMaterial = () => starMaterial.clone();
+let rainHeads = null;
+const rainTails = new THREE.LineSegments(tailGeo, new THREE.LineBasicMaterial({vertexColors:true,
+  transparent:true, depthWrite:false, blending:THREE.CustomBlending,
+  blendSrc:THREE.OneFactor, blendDst:THREE.OneFactor,
+  blendSrcAlpha:THREE.ZeroFactor, blendDstAlpha:THREE.OneFactor}));
+rainTails.frustumCulled = false;
+scene.add(rainTails);
+function updateRain(time, dt) {
+  if (!rainHeads) {
+    const m = rainMaterial();
+    m.uniforms.fade.value = 1;
+    rainHeads = new THREE.Points(headGeo, m);
+    rainHeads.frustumCulled = false;
+    scene.add(rainHeads);
+  }
+  rainHeads.material.uniforms.time.value = time/1000;
+  const hp = headGeo.attributes.position, hc = headGeo.attributes.color, hs = headGeo.attributes.size;
+  const tp = tailGeo.attributes.position, tc = tailGeo.attributes.color;
+  drops.forEach((d,i) => {
+    if (d.live) {
+      d.pos.y -= d.speed*dt;
+      if (d.pos.y < 0.03) d.live = false;
+    }
+    if (!d.live) {
+      d.wait -= dt;
+      if (raining && starArea && d.wait <= 0) {
+        const {x0,x1,z0,z1,y} = starArea;
+        d.pos.set(x0+Math.random()*(x1-x0), y, z0+Math.random()*(z1-z0));
+        d.speed = 0.35+Math.random()*0.6;
+        d.len = 0.12+d.speed*0.3;
+        d.wait = Math.random()*1.5;
+        d.top = y;
+        d.live = true;
+      } else if (!raining) d.wait = Math.random()*2; // so the next rain starts gently
+    }
+    const k = d.live ? 1 : 0, c = d.color;
+    hp.setXYZ(i, d.pos.x, d.pos.y, d.pos.z);
+    hc.setXYZ(i, c.r*k, c.g*k, c.b*k);
+    hs.setX(i, 7);
+    // tail fades smoothly from the star upward, never above the ceiling
+    for (let j=0;j<TAIL;j++) for (let e=0;e<2;e++) {
+      const f = (j+e)/TAIL, n = (i*TAIL+j)*2+e, glow = k*(1-f)**2*0.8;
+      tp.setXYZ(n, d.pos.x, Math.min(d.pos.y + d.len*f, d.top || d.pos.y), d.pos.z);
+      tc.setXYZ(n, c.r*glow, c.g*glow, c.b*glow);
+    }
+  });
+  for (const a of [hp,hc,hs,tp,tc]) a.needsUpdate = true;
+}
+
+// Smooth invisible hand shape: small spheres along each finger bone
+const handShape = new THREE.InstancedMesh(new THREE.SphereGeometry(1,10,8), hidden, 600);
+handShape.frustumCulled = false;
+handShape.renderOrder = -1;
+scene.add(handShape);
+const fingers = ['thumb','index-finger','middle-finger','ring-finger','pinky-finger'].map(f =>
+  ['wrist', ...['metacarpal','phalanx-proximal','phalanx-intermediate','phalanx-distal','tip']
+    .filter(j => !(f === 'thumb' && j === 'phalanx-intermediate')).map(j => f+'-'+j)]);
+const pa = new THREE.Vector3(), pb = new THREE.Vector3(), dummy = new THREE.Object3D();
+function updateHands() {
+  let n = 0;
+  for (let h=0;h<2;h++) {
+    const hand = renderer.xr.getHand(h);
+    if (!hand.visible) continue;
+    for (const chain of fingers) for (let k=1;k<chain.length;k++) {
+      const a = hand.joints[chain[k-1]], b = hand.joints[chain[k]];
+      if (!a?.visible || !b?.visible) continue;
+      pa.setFromMatrixPosition(a.matrixWorld);
+      pb.setFromMatrixPosition(b.matrixWorld);
+      for (let t=0;t<=1;t+=0.2) {
+        dummy.position.lerpVectors(pa, pb, t);
+        dummy.scale.setScalar(THREE.MathUtils.lerp(a.jointRadius||0.01, b.jointRadius||0.01, t));
+        dummy.updateMatrix();
+        handShape.setMatrixAt(n++, dummy.matrix);
+      }
+    }
+  }
+  handShape.count = n;
+  handShape.instanceMatrix.needsUpdate = true;
+}
+
+// Real room geometry (invisible, used for collisions and hiding)
+function updateSurfaces(frame) {
+  const space = renderer.xr.getReferenceSpace();
+  const found = new Set();
+  const sync = (item, poseSpace, build) => {
+    found.add(item);
+    let s = surfaces.get(item);
+    if (!s || s.time !== item.lastChangedTime) {
+      if (s) { scene.remove(s.mesh); s.mesh.geometry.dispose(); }
+      s = {mesh:new THREE.Mesh(build(), hidden), time:item.lastChangedTime};
+      s.mesh.matrixAutoUpdate = false;
+      s.mesh.renderOrder = -1;
+      s.isMesh = !!item.vertices;
+      const lit = new THREE.Mesh(s.mesh.geometry, roomLight);
+      lit.renderOrder = -0.5;
+      lit.frustumCulled = false;
+      s.mesh.add(lit);
+      scene.add(s.mesh);
+      s.isWall = item.semanticLabel === 'wall';
+      surfaces.set(item, s);
+    }
+    const pose = frame.getPose(poseSpace, space);
+    if (pose) { s.mesh.matrix.fromArray(pose.transform.matrix); s.mesh.matrixWorld.copy(s.mesh.matrix); }
+  };
+  frame.detectedMeshes?.forEach(m => sync(m, m.meshSpace, () => {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(m.vertices.slice(),3));
+    g.setIndex(new THREE.BufferAttribute(m.indices.slice(),1));
+    g.computeBoundingSphere();
+    return g;
+  }));
+  frame.detectedPlanes?.forEach(p => sync(p, p.planeSpace, () => {
+    const pts = p.polygon.map(v => new THREE.Vector3(v.x,v.y,v.z));
+    const idx = [];
+    for (let i=1;i<pts.length-1;i++) idx.push(0,i,i+1);
+    const g = new THREE.BufferGeometry().setFromPoints(pts);
+    g.setIndex(idx);
+    return g;
+  }));
+  for (const [k,s] of surfaces) if (!found.has(k)) {
+    scene.remove(s.mesh); s.mesh.geometry.dispose(); surfaces.delete(k);
+  }
+}
+
+let tick = 0, last = 0, started = 0, asked = false;
+function loop(time, frame) {
+  const dt = Math.min((time-last)/1000, 0.05); last = time;
+  if (frame) {
+    updateSurfaces(frame);
+    updateHands();
+    updateDial();
+    updateSwitch(time);
+    updateStarSwitch(time);
+    updateStars(frame, time, dt);
+    updateClap(time);
+    updateRain(time, dt);
+    updateBeam(dt);
+    tick++;
+    started ||= time;
+    // No room data after 4 seconds: ask the headset to scan the room
+    if (!asked && !surfaces.size && time-started > 4000) {
+      asked = true;
+      frame.session.initiateRoomCapture?.().catch(()=>{});
+    }
+    const tips = inputs.map(o => o.joints ? o.joints['index-finger-tip'] : o)
+      .filter(o => o && o.visible)
+      .map(o => new THREE.Vector3().setFromMatrixPosition(o.matrixWorld));
+    const walls = [...surfaces.values()].map(s => s.mesh);
+    const realWalls = [...surfaces.values()].filter(s => s.isWall).map(s => s.mesh);
+    for (let i=bubbles.length-1;i>=0;i--) {
+      const b = bubbles[i], {r,v} = b.userData;
+      if (b.userData.age > 0.5 && tips.some(t => t.distanceTo(b.position) < r+0.02)) {
+        burst(b.position, b.material.color);
+        scene.remove(b); bubbles.splice(i,1); continue;
+      }
+      shimmer(b, time, dt);
+      if (!b.userData.beam) {
+        v.x += (Math.random()-0.5)*0.1*dt;
+        v.z += (Math.random()-0.5)*0.1*dt;
+      }
+      if (!b.userData.beam) v.y += (0.03-v.y)*0.5*dt;
+      const speed = v.length();
+      ray.set(b.position, v.clone().normalize());
+      ray.far = r + speed*0.15; // look ahead, since checks are spaced out
+      // Wall checks are costly, so each bubble is checked every 6th frame
+      const hit = (tick+i)%6 === 0 && ray.intersectObjects(walls, false)[0];
+      // Walls explode; furniture, floor and ceiling still bounce
+      const wallHit = (tick+i)%6 === 0 && ray.intersectObjects(realWalls, false)[0];
+      if (wallHit && (!hit || wallHit.distance <= hit.distance + 0.1)) {
+        const n = wallHit.face.normal.clone().transformDirection(wallHit.object.matrixWorld);
+        if (n.dot(v) > 0) n.negate();
+        firework(wallHit.point.clone().addScaledVector(n, 0.08), n);
+        scene.remove(b); bubbles.splice(i,1); continue;
+      }
+      if (hit) {
+        const n = hit.face.normal.clone().transformDirection(hit.object.matrixWorld);
+        if (n.dot(v) > 0) n.negate();
+        v.reflect(n).multiplyScalar(0.85);
+      }
+      b.position.addScaledVector(v, dt);
+    }
+  }
+  for (let i=sparks.length-1;i>=0;i--) {
+    const m = sparks[i], u = m.userData, a = m.geometry.attributes.position;
+    u.life -= dt;
+    // Fireworks slow down and fall
+    if (u.gravity) u.vel.forEach(v => { v.multiplyScalar(1-u.drag*dt); v.y -= u.gravity*dt; });
+    u.vel.forEach((v,j) => a.setXYZ(j, a.getX(j)+v.x*dt, a.getY(j)+v.y*dt, a.getZ(j)+v.z*dt));
+    a.needsUpdate = true;
+    m.material.opacity = THREE.MathUtils.clamp(u.life, 0, 1);
+    if (u.trail) {
+      const t = u.trail.geometry.attributes.position;
+      u.vel.forEach((v,j) => {
+        const x = a.getX(j), y = a.getY(j), z = a.getZ(j);
+        t.setXYZ(j*2, x, y, z);
+        t.setXYZ(j*2+1, x-v.x*0.09, y-v.y*0.09, z-v.z*0.09);
       });
-      scene.add(controller);
+      t.needsUpdate = true;
+      u.trail.material.opacity = m.material.opacity;
+      // sparks crackle and twinkle as they die out
+      if (u.life < 0.8) m.material.opacity *= Math.random() < 0.5 ? 0.2 : 1.2;
     }
+    if (u.life <= 0) { scene.remove(m); u.trail?.geometry.dispose(); u.trail?.material.dispose(); m.geometry.dispose(); m.material.dispose(); sparks.splice(i,1); }
+  }
+  updateRoomLight(dt);
+  renderer.render(scene, camera);
+}
+renderer.setAnimationLoop(loop);
 
-    let palmSwitch = null;
-    let switchLabel = null;
-
-    function createButton(fontFamily, fontTexture) {
-      const button = new ThreeMeshUI.Block({
-        width: 0.12,
-        height: 0.06,
-        justifyContent: 'center',
-        fontFamily,
-        fontTexture,
-        fontSize: 0.025,
-        borderRadius: 0.015,
-        backgroundColor: new THREE.Color(0x555555),
-        backgroundOpacity: 1
-      });
-      const label = new ThreeMeshUI.Text({ content: 'OFF' });
-      button.add(label);
-      button.setupState({
-        state: 'on',
-        attributes: {
-          backgroundColor: new THREE.Color(0x087f8c),
-          backgroundOpacity: 1
-        }
-      });
-      button.setupState({
-        state: 'off',
-        attributes: {
-          backgroundColor: new THREE.Color(0x555555),
-          backgroundOpacity: 1
-        }
-      });
-      button.setState('off');
-      button.visible = false;
-      button.renderOrder = 10;
-      scene.add(button);
-      return { button, label };
-    }
-
-    async function loadPalmButton() {
-      const fontBase = 'https://cdn.jsdelivr.net/gh/felixmariotto/three-mesh-ui@6.5.4/examples/assets/';
-      const [fontFamily, fontTexture] = await Promise.all([
-        fetch(`${fontBase}Roboto-msdf.json`).then(response => {
-          if (!response.ok) throw new Error(`Font data request failed: ${response.status}`);
-          return response.json();
-        }),
-        new THREE.TextureLoader().loadAsync(`${fontBase}Roboto-msdf.png`)
-      ]);
-      const button = createButton(fontFamily, fontTexture);
-      palmSwitch = button.button;
-      switchLabel = button.label;
-    }
-    loadPalmButton().catch(error => console.error('Could not load the palm button:', error));
-
-    function jointPosition(hand, name) {
-      const joint = hand?.joints?.[name];
-      if (!joint?.visible) return null;
-      return new THREE.Vector3().setFromMatrixPosition(joint.matrixWorld);
-    }
-
-    function getHandPalm(hand) {
-      if (!hand?.visible) return null;
-
-      const wrist = jointPosition(hand, 'wrist');
-      const index = jointPosition(hand, 'index-finger-phalanx-proximal');
-      const pinky = jointPosition(hand, 'pinky-finger-phalanx-proximal');
-      const middle = jointPosition(hand, 'middle-finger-phalanx-proximal');
-      if (!wrist || !index || !pinky || !middle) return null;
-
-      const side = index.clone().sub(wrist);
-      const width = pinky.clone().sub(wrist);
-      const normal = width.cross(side).normalize();
-      const head = new THREE.Vector3()
-        .setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
-      const center = wrist.clone().lerp(middle, 0.55);
-      const facing = normal.dot(head.sub(center).normalize());
-
-      const up = middle.clone().sub(wrist);
-      up.addScaledVector(normal, -up.dot(normal)).normalize();
-      const right = up.clone().cross(normal).normalize();
-      center.addScaledVector(normal, 0.035);
-
-      return { normal, up, right, center, facing };
-    }
-
-    function updatePalmSwitch(time) {
-      if (!palmSwitch) return;
-
-      let leftHand = null;
-      let rightHand = null;
-
-      for (const hand of handObjects) {
-        const handedness = hand.userData.handedness;
-        if (handedness === 'left') leftHand = hand;
-        if (handedness === 'right') rightHand = hand;
-      }
-
-      if (!leftHand) {
-        leftHand = handObjects.find(hand => hand.visible);
-      }
-
-      const palm = getHandPalm(leftHand);
-      if (!palm) {
-        palmSwitch.visible = false;
-        switchTouched = false;
-        return;
-      }
-
-      palmSwitch.visible = palm.facing > (palmSwitch.visible ? 0.35 : 0.6);
-      palmSwitch.position.copy(palm.center);
-      palmSwitch.quaternion.setFromRotationMatrix(
-        new THREE.Matrix4().makeBasis(palm.right, palm.up, palm.normal)
-      );
-      palmSwitch.updateMatrixWorld();
-
-      if (!palmSwitch.visible) {
-        switchTouched = false;
-        return;
-      }
-
-      const rightIndex = jointPosition(rightHand, 'index-finger-tip');
-      if (!rightIndex) {
-        switchTouched = false;
-        return;
-      }
-
-      const localPoint = palmSwitch.worldToLocal(rightIndex.clone());
-      const touching = Math.abs(localPoint.x) < 0.06 &&
-        Math.abs(localPoint.y) < 0.03 &&
-        Math.abs(localPoint.z) < 0.025;
-
-      if (touching && !switchTouched && time - lastSwitchTap > 700) {
-        toggleOn = !toggleOn;
-        lastSwitchTap = time;
-        switchLabel.set({ content: toggleOn ? 'ON' : 'OFF' });
-        palmSwitch.setState(toggleOn ? 'on' : 'off');
-      }
-      switchTouched = touching;
-    }
-
-    renderer.setAnimationLoop((time, frame) => {
-      if (frame) updatePalmSwitch(time);
-      ThreeMeshUI.update();
-      renderer.render(scene, camera);
+document.getElementById('start').onclick = async () => {
+  if (renderer.xr.isPresenting) return;
+  try {
+    const session = await navigator.xr.requestSession('immersive-ar', {
+      requiredFeatures:['local-floor'],
+      optionalFeatures:['plane-detection','mesh-detection','hand-tracking']
     });
-
-    window.addEventListener('resize', () => {
-      camera.aspect = window.innerWidth / window.innerHeight;
-      camera.updateProjectionMatrix();
-      renderer.setSize(window.innerWidth, window.innerHeight);
-    });
-
-    enterButton.addEventListener('click', async () => {
-      if (!navigator.xr) return;
-
-      try {
-        const supported = await navigator.xr.isSessionSupported('immersive-ar');
-        if (!supported) return;
-
-        const session = await navigator.xr.requestSession('immersive-ar', {
-          requiredFeatures: ['local-floor'],
-          optionalFeatures: ['hand-tracking']
-        });
-
-        renderer.xr.setReferenceSpaceType('local-floor');
-        await renderer.xr.setSession(session);
-      } catch (error) {
-        console.error(error);
-      }
-    });
-  </script>
+    renderer.xr.setReferenceSpaceType('local-floor');
+    session.addEventListener('end', () => { surfaces.forEach(s => scene.remove(s.mesh)); surfaces.clear(); queue.length = 0; raining = false; drops.forEach(d => d.live = false); if (stars) { scene.remove(stars); stars = starKey = null; } started = 0; asked = false; });
+    await renderer.xr.setSession(session);
+  } catch (e) {
+    msg.textContent = 'Could not start. Open this over https in the Quest Browser. ' + e.message;
+  }
+};
+</script>
 </body>
 </html>
