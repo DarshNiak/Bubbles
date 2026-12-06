@@ -53,9 +53,6 @@
     renderer.xr.enabled = true;
     renderer.xr.setFramebufferScaleFactor(1.2);
     renderer.xr.setFoveation(0.3);
-    renderer.setAnimationLoop(() => {
-      renderer.render(scene, camera);
-    });
     document.body.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
@@ -65,6 +62,147 @@
       0.05,
       30
     );
+
+    let toggleOn = false;
+    let switchTouched = false;
+    let lastSwitchTap = -1000;
+
+    const handObjects = [renderer.xr.getHand(0), renderer.xr.getHand(1)];
+    for (let i = 0; i < handObjects.length; i++) {
+      const hand = handObjects[i];
+      scene.add(hand);
+
+      const controller = renderer.xr.getController(i);
+      controller.addEventListener('connected', event => {
+        hand.userData.handedness = event.data?.handedness;
+      });
+      scene.add(controller);
+    }
+
+    const switchCanvas = document.createElement('canvas');
+    switchCanvas.width = 256;
+    switchCanvas.height = 128;
+    const switchTexture = new THREE.CanvasTexture(switchCanvas);
+    switchTexture.colorSpace = THREE.SRGBColorSpace;
+
+    const palmSwitch = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.12, 0.06),
+      new THREE.MeshBasicMaterial({
+        map: switchTexture,
+        transparent: true,
+        side: THREE.DoubleSide,
+        depthTest: false
+      })
+    );
+    palmSwitch.visible = false;
+    palmSwitch.renderOrder = 10;
+    scene.add(palmSwitch);
+
+    function drawSwitch() {
+      const context = switchCanvas.getContext('2d');
+      context.clearRect(0, 0, switchCanvas.width, switchCanvas.height);
+      context.fillStyle = toggleOn ? '#087f8c' : '#555555';
+      context.beginPath();
+      context.roundRect(4, 4, 248, 120, 60);
+      context.fill();
+      context.fillStyle = '#ffffff';
+      context.beginPath();
+      context.arc(toggleOn ? 192 : 64, 64, 50, 0, Math.PI * 2);
+      context.fill();
+      context.font = 'bold 36px sans-serif';
+      context.textAlign = 'center';
+      context.fillStyle = '#ffffff';
+      context.fillText(toggleOn ? 'ON' : 'OFF', toggleOn ? 74 : 182, 77);
+      switchTexture.needsUpdate = true;
+    }
+    drawSwitch();
+
+    function jointPosition(hand, name) {
+      const joint = hand?.joints?.[name];
+      if (!joint?.visible) return null;
+      return new THREE.Vector3().setFromMatrixPosition(joint.matrixWorld);
+    }
+
+    function getHandPalm(hand) {
+      if (!hand?.visible) return null;
+
+      const wrist = jointPosition(hand, 'wrist');
+      const index = jointPosition(hand, 'index-finger-phalanx-proximal');
+      const pinky = jointPosition(hand, 'pinky-finger-phalanx-proximal');
+      const middle = jointPosition(hand, 'middle-finger-phalanx-proximal');
+      if (!wrist || !index || !pinky || !middle) return null;
+
+      const side = index.clone().sub(wrist);
+      const width = pinky.clone().sub(wrist);
+      let normal = width.cross(side).normalize();
+
+      const head = new THREE.Vector3();
+      head.setFromMatrixPosition(renderer.xr.getCamera().matrixWorld);
+      if (normal.dot(head.clone().sub(wrist).normalize()) < 0) {
+        normal.negate();
+      }
+
+      const up = middle.clone().sub(wrist);
+      up.addScaledVector(normal, -up.dot(normal)).normalize();
+      const right = up.clone().cross(normal).normalize();
+      const center = wrist.clone()
+        .lerp(middle, 0.55)
+        .addScaledVector(normal, 0.035);
+
+      return { normal, up, right, center };
+    }
+
+    function updatePalmSwitch(time) {
+      let leftHand = null;
+      let rightHand = null;
+
+      for (const hand of handObjects) {
+        const handedness = hand.userData.handedness;
+        if (handedness === 'left') leftHand = hand;
+        if (handedness === 'right') rightHand = hand;
+      }
+
+      if (!leftHand) {
+        leftHand = handObjects.find(hand => hand.visible);
+      }
+
+      const palm = getHandPalm(leftHand);
+      if (!palm) {
+        palmSwitch.visible = false;
+        switchTouched = false;
+        return;
+      }
+
+      palmSwitch.visible = true;
+      palmSwitch.position.copy(palm.center);
+      palmSwitch.quaternion.setFromRotationMatrix(
+        new THREE.Matrix4().makeBasis(palm.right, palm.up, palm.normal)
+      );
+      palmSwitch.updateMatrixWorld();
+
+      const rightIndex = jointPosition(rightHand, 'index-finger-tip');
+      if (!rightIndex) {
+        switchTouched = false;
+        return;
+      }
+
+      const localPoint = palmSwitch.worldToLocal(rightIndex.clone());
+      const touching = Math.abs(localPoint.x) < 0.06 &&
+        Math.abs(localPoint.y) < 0.03 &&
+        Math.abs(localPoint.z) < 0.025;
+
+      if (touching && !switchTouched && time - lastSwitchTap > 700) {
+        toggleOn = !toggleOn;
+        lastSwitchTap = time;
+        drawSwitch();
+      }
+      switchTouched = touching;
+    }
+
+    renderer.setAnimationLoop((time, frame) => {
+      if (frame) updatePalmSwitch(time);
+      renderer.render(scene, camera);
+    });
 
     window.addEventListener('resize', () => {
       camera.aspect = window.innerWidth / window.innerHeight;
@@ -80,7 +218,8 @@
         if (!supported) return;
 
         const session = await navigator.xr.requestSession('immersive-ar', {
-          requiredFeatures: ['local-floor']
+          requiredFeatures: ['local-floor'],
+          optionalFeatures: ['hand-tracking']
         });
 
         renderer.xr.setReferenceSpaceType('local-floor');
